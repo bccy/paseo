@@ -42,7 +42,8 @@ jobs:
       - name: Select Xcode 26 (macos-15 images default to Xcode 16)
         run: |
           set -euo pipefail
-          if xcodebuild -version 2>/dev/null | grep -qE '^Xcode 26\.'; then
+          ACTIVE_XCODE=$(xcodebuild -version 2>/dev/null || true)
+          if [[ "$ACTIVE_XCODE" == *"Xcode 26."* ]]; then
             echo "Active Xcode is already 26.x: $(xcode-select -p)"
           else
             XCODE=$(ls -d /Applications/Xcode[_-]26*.app | sort -V | tail -1)
