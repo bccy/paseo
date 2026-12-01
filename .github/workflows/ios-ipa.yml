@@ -27,6 +27,10 @@ on:
           - macos-26-intel
           - macos-15
           - macos-26
+      clean_cache:
+        description: "清空本地 Mac 缓存（node_modules / ios prebuild / DerivedData）做全量冷编"
+        type: boolean
+        default: false
 
 env:
   BUNDLE_ID: tg.tgqq3913.tool8
@@ -38,6 +42,9 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 本地常驻 Mac 保留 node_modules 与 ios/Pods 供指纹缓存复用；云端或 clean_cache 时全量清理。
+          clean: ${{ runner.name != 'macos15' || inputs.clean_cache == true }}
 
       - name: Select Xcode 26 (macos-15 images default to Xcode 16)
         run: |
@@ -58,7 +65,25 @@ jobs:
           cache: npm
 
       - name: Install dependencies (applies patches/ via postinstall)
-        run: npm ci
+        env:
+          IS_LOCAL_MAC: ${{ runner.name == 'macos15' && '1' || '0' }}
+          CLEAN_CACHE: ${{ inputs.clean_cache == true && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          DEPS_HASH=$(
+            {
+              shasum -a 256 package-lock.json
+              find patches -type f | LC_ALL=C sort | xargs shasum -a 256
+            } | shasum -a 256 | awk '{print $1}'
+          )
+          STAMP="node_modules/.paseo-deps-hash"
+          if [ "$IS_LOCAL_MAC" = "1" ] && [ "$CLEAN_CACHE" != "1" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$DEPS_HASH" ] && [ -d node_modules ]; then
+            echo "命中本地依赖缓存（deps=${DEPS_HASH:0:12}），跳过 npm ci"
+          else
+            echo "执行 npm ci（deps=${DEPS_HASH:0:12}）"
+            npm ci
+            printf '%s\n' "$DEPS_HASH" > "$STAMP"
+          fi
 
       - name: Build app deps
         run: npm run build:app-deps
@@ -81,7 +106,25 @@ jobs:
 
       - name: Prebuild iOS project (runs pod install)
         working-directory: packages/app
-        run: npx expo prebuild --platform ios --clean --non-interactive
+        env:
+          IS_LOCAL_MAC: ${{ runner.name == 'macos15' && '1' || '0' }}
+          CLEAN_CACHE: ${{ inputs.clean_cache == true && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          NATIVE_HASH=$(
+            {
+              shasum -a 256 package.json ../../package-lock.json app.config.js native-release-version.js
+              find modules plugins assets/images ../../patches -type f 2>/dev/null | LC_ALL=C sort | xargs shasum -a 256
+            } | shasum -a 256 | awk '{print $1}'
+          )
+          STAMP="ios/.paseo-prebuild-hash"
+          if [ "$IS_LOCAL_MAC" = "1" ] && [ "$CLEAN_CACHE" != "1" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$NATIVE_HASH" ] && [ -d ios/Pods ] && ls -d ios/*.xcworkspace >/dev/null 2>&1; then
+            echo "命中本地 iOS Prebuild/Pods 缓存（native=${NATIVE_HASH:0:12}），跳过 expo prebuild --clean"
+          else
+            echo "执行 expo prebuild --clean（native=${NATIVE_HASH:0:12}）"
+            npx expo prebuild --platform ios --clean --non-interactive
+            printf '%s\n' "$NATIVE_HASH" > "$STAMP"
+          fi
 
       - name: Import certificate and provisioning profile
         env:
@@ -130,6 +173,9 @@ jobs:
 
       - name: Archive (signed, manual signing)
         working-directory: packages/app
+        env:
+          IS_LOCAL_MAC: ${{ runner.name == 'macos15' && '1' || '0' }}
+          CLEAN_CACHE: ${{ inputs.clean_cache == true && '1' || '0' }}
         run: |
           set -euo pipefail
           WORKSPACE=$(ls -d ios/*.xcworkspace | head -1)
@@ -142,14 +188,35 @@ jobs:
           fi
           echo "workspace=$WORKSPACE scheme=$SCHEME profile=$PROFILE_NAME"
           rm -rf build/Paseo.xcarchive build/ipa
+
+          EXTRA_ARGS=()
+          if [ "$IS_LOCAL_MAC" = "1" ]; then
+            DERIVED_DATA="$HOME/Library/Developer/Xcode/DerivedData-paseo"
+            if [ "$CLEAN_CACHE" = "1" ]; then
+              rm -rf "$DERIVED_DATA"
+            fi
+            EXTRA_ARGS+=(-derivedDataPath "$DERIVED_DATA" COMPILER_INDEX_STORE_ENABLE=NO)
+            if [ -x "$HOME/local/bin/ccache-clang" ] && [ -x "$HOME/local/bin/ccache-clang++" ]; then
+              echo "启用 ccache 编译缓存"
+              "$HOME/local/bin/ccache" -z || true
+              EXTRA_ARGS+=(CC="$HOME/local/bin/ccache-clang" CXX="$HOME/local/bin/ccache-clang++")
+            fi
+          fi
+
           xcodebuild archive \
             -workspace "$WORKSPACE" -scheme "$SCHEME" \
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -archivePath build/Paseo.xcarchive \
+            "${EXTRA_ARGS[@]}" \
             DEVELOPMENT_TEAM="$TEAM_ID" \
             CODE_SIGN_STYLE=Manual \
             CODE_SIGN_IDENTITY="Apple Distribution" \
             PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME"
+
+          if [ "$IS_LOCAL_MAC" = "1" ] && [ -x "$HOME/local/bin/ccache" ]; then
+            echo "--- ccache 统计 ---"
+            "$HOME/local/bin/ccache" -s || true
+          fi
 
       - name: Export ad-hoc ipa
         working-directory: packages/app
