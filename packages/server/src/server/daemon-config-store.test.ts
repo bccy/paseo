@@ -1163,6 +1163,39 @@ describe("DaemonConfigStore", () => {
     });
   });
 
+  test("patch persists shown models in order without repeats, and an empty list clears them", async () => {
+    const paseoHome = mkdtempSync(path.join(tmpdir(), "paseo-daemon-config-store-"));
+    tempDirs.push(paseoHome);
+
+    const store = new DaemonConfigStore(
+      paseoHome,
+      {
+        mcp: { injectIntoAgents: false },
+        browserTools: { enabled: false },
+        providers: { pi: { enabled: true } },
+        metadataGeneration: { providers: [] },
+        autoArchiveAfterMerge: false,
+        enableTerminalAgentHooks: false,
+        appendSystemPrompt: "",
+      },
+      undefined,
+    );
+
+    const shown = await store.patch({
+      providers: { pi: { shownModels: ["gpt-5", "sonnet", "gpt-5", "haiku"] } },
+    });
+    expect(shown.providers.pi?.shownModels).toEqual(["gpt-5", "sonnet", "haiku"]);
+    expect(loadPersistedConfig(paseoHome).agents?.providers?.pi?.shownModels).toEqual([
+      "gpt-5",
+      "sonnet",
+      "haiku",
+    ]);
+
+    const cleared = await store.patch({ providers: { pi: { shownModels: [] } } });
+    expect(cleared.providers.pi).toEqual({ enabled: true });
+    expect(loadPersistedConfig(paseoHome).agents?.providers?.pi).not.toHaveProperty("shownModels");
+  });
+
   test("patch persists daemon append system prompt into config.json", async () => {
     const paseoHome = mkdtempSync(path.join(tmpdir(), "paseo-daemon-config-store-"));
     tempDirs.push(paseoHome);
@@ -1512,6 +1545,64 @@ describe("DaemonConfigStore reload", () => {
     expect(store.get().plugins).toEqual({
       a: { source: "directory", path: "/a", enabled: true },
       b: { source: "directory", path: "/b", enabled: false },
+    });
+  });
+
+  describe("plugin entries edited in config.json while the daemon runs", () => {
+    const other = { source: "directory", path: "/other", enabled: true } as const;
+    const local = { source: "directory", path: "/local", enabled: true } as const;
+
+    function disableOther(store: DaemonConfigStore) {
+      return store.patch((current) => ({
+        plugins: { ...current.plugins, other: { ...current.plugins.other!, enabled: false } },
+      }));
+    }
+
+    function removeOther(store: DaemonConfigStore) {
+      return store.patch((current) => {
+        const { other: _removed, ...rest } = current.plugins;
+        return { plugins: rest };
+      });
+    }
+
+    test("keeps a hand-added entry on disk when another plugin changes", async () => {
+      const { paseoHome, store, persisted } = createReloadableStore({
+        initialPersisted: { version: 1, plugins: { other } },
+      });
+      writeConfig(paseoHome, { ...persisted, plugins: { other, local } });
+
+      await disableOther(store);
+
+      expect(loadPersistedConfig(paseoHome).plugins).toEqual({
+        other: { ...other, enabled: false },
+        local,
+      });
+      expect(store.get().plugins).toEqual({ other: { ...other, enabled: false } });
+    });
+
+    test("does not write back an entry removed by hand when another plugin changes", async () => {
+      const { paseoHome, store, persisted } = createReloadableStore({
+        initialPersisted: { version: 1, plugins: { other, local } },
+      });
+      writeConfig(paseoHome, { ...persisted, plugins: { other } });
+
+      await disableOther(store);
+
+      expect(loadPersistedConfig(paseoHome).plugins).toEqual({
+        other: { ...other, enabled: false },
+      });
+    });
+
+    test("removing a plugin deletes only that entry from disk", async () => {
+      const { paseoHome, store, persisted } = createReloadableStore({
+        initialPersisted: { version: 1, plugins: { other } },
+      });
+      writeConfig(paseoHome, { ...persisted, plugins: { other, local } });
+
+      await removeOther(store);
+
+      expect(loadPersistedConfig(paseoHome).plugins).toEqual({ local });
+      expect(store.get().plugins).toEqual({});
     });
   });
 

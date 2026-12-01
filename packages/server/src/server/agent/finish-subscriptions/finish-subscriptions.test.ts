@@ -5,13 +5,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import { formatAgentMessage, parseAgentMessage } from "../agent-messages/envelope.js";
+import {
+  createAgentMessageDelivery,
+  createMemoryAgentMessageQueueStore,
+} from "../agent-messages/index.js";
 import type { WaitForFinishResult } from "@getpaseo/client/internal/daemon-client";
-import type { AgentMessageDelivery } from "../agent-messages/index.js";
 import { buildStoredAgentPayload } from "../agent-projections.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import {
   createFinishSubscriptions,
   createJsonFinishSubscriptionStore,
+  type FinishMessages,
   type FinishObservation,
   type FinishSubscription,
   type FinishSubscriptions,
@@ -61,18 +65,18 @@ class Observation implements FinishObservation {
     return this.permission.promise;
   }
 }
-class Delivery implements AgentMessageDelivery {
+class Delivery implements FinishMessages {
   prompts: string[] = [];
   /** Prompts as the recipient's provider receives them, inside their envelope. */
   enqueued: string[] = [];
   acknowledgments: Array<ReturnType<typeof deferred<"steered">>> = [];
-  enqueue(message: Parameters<AgentMessageDelivery["enqueue"]>[0]) {
-    this.prompts.push(String(message.prompt));
+  async enqueue(message: Parameters<FinishMessages["enqueue"]>[0]) {
+    this.prompts.push(message.text);
     this.enqueued.push(
       formatAgentMessage({
         id: "notification",
         source: message.source ?? null,
-        text: String(message.prompt),
+        text: message.text,
       }),
     );
     const acknowledgment = deferred<"steered">();
@@ -80,10 +84,17 @@ class Delivery implements AgentMessageDelivery {
     return {
       status: "queued" as const,
       messageId: "notification",
+      activeTurnBehavior: "queue" as const,
+      guidance: "",
       dispatched: acknowledgment.promise,
     };
   }
-  async close() {}
+  dispatchOf() {
+    return undefined;
+  }
+  hasPending() {
+    return false;
+  }
   async waitForDispatch() {}
 }
 const homes: string[] = [];
@@ -558,28 +569,35 @@ test("an undispatched follow-up does not block the running child's permission no
   expect(await state.store.list()).toHaveLength(2);
 });
 
-describe("a child that ends its turn while it is still working", () => {
-  async function following(state: Awaited<ReturnType<typeof scenario>>) {
+const STILL_WORKING = "You will be notified again when it settles";
+
+describe("a child that ends its turn with work pending", () => {
+  /** Ends the child's first turn with `work` pending; the caller accepts the turn-end notice. */
+  async function following(
+    state: Awaited<ReturnType<typeof scenario>>,
+    work: PendingWork[] = ["background work"],
+  ) {
     await state.service.register(intent);
     await until(() => state.observation.waits.length === 1);
-    state.observation.work.set("child", ["background work"]);
+    state.observation.work.set("child", work);
     state.observation.waits[0]!.result.resolve(outcome("idle", "child", "Waiting for the build"));
     await until(() => state.delivery.prompts.length === 1);
     state.delivery.acknowledgments[0]!.resolve("steered");
     await until(() => state.observation.waits.length === 2);
   }
+  const wait = (state: Awaited<ReturnType<typeof scenario>>, child: string, index = 0) =>
+    state.observation.waitsFor(child)[index]!;
 
-  test("reports one interim notice, then finished with the reply of the turn that settles it", async () => {
+  test("reports the turn end at once with its pending work, then the final finish", async () => {
     const state = await scenario();
     await following(state);
-    const interim = state.delivery.prompts[0]!;
-    expect(interim).toContain("Agent child (Child) ended its turn but is still working");
-    expect(interim).toContain("background work");
-    expect(interim).toContain("This is not its final reply");
-    expect(interim).toContain("Waiting for the build");
-    expect(interim).not.toContain("Child) finished.");
+    // A task such as a dev server can run for as long as the child lives.
+    expect(state.delivery.prompts[0]).toContain("Agent child (Child) finished.");
+    expect(state.delivery.prompts[0]).toContain("Waiting for the build");
+    expect(state.delivery.prompts[0]).toContain("It still has background work that will wake it.");
+    expect(state.delivery.prompts[0]).toContain(STILL_WORKING);
     expect(parseAgentMessage(state.delivery.enqueued[0]!)).toMatchObject({
-      source: { kind: "agent-notification", event: "message" },
+      source: { kind: "agent-notification", event: "finished" },
     });
     expect(await state.store.list()).toEqual([
       expect.objectContaining({ followingSince: expect.any(String) }),
@@ -590,8 +608,9 @@ describe("a child that ends its turn while it is still working", () => {
     await until(() => state.delivery.prompts.length === 2);
     expect(state.delivery.prompts[1]).toContain("Agent child (Child) finished.");
     expect(state.delivery.prompts[1]).toContain("FINAL: done");
+    expect(state.delivery.prompts[1]).not.toContain(STILL_WORKING);
     expect(parseAgentMessage(state.delivery.enqueued[1]!)).toMatchObject({
-      source: { event: "finished" },
+      source: { kind: "agent-notification", event: "finished" },
     });
     state.delivery.acknowledgments[1]!.resolve("steered");
     await expect.poll(async () => (await state.store.list()).length).toBe(0);
@@ -600,19 +619,24 @@ describe("a child that ends its turn while it is still working", () => {
     expect(state.service.hasPendingForCaller("parent")).toBe(false);
   });
 
-  test("stays silent for turns that end while work is still pending", async () => {
+  test("reports each later turn that ends while work is still pending", async () => {
     const state = await scenario();
-    await following(state);
+    await following(state, ["queued messages"]);
+    expect(state.delivery.prompts[0]).toContain("It still has queued messages.");
     state.observation.waits[1]!.result.resolve(outcome("idle", "child", "Still waiting"));
+    await until(() => state.delivery.prompts.length === 2);
+    expect(state.delivery.prompts[1]).toContain("Still waiting");
+    expect(state.delivery.prompts[1]).toContain(STILL_WORKING);
+    state.delivery.acknowledgments[1]!.resolve("steered");
     await until(() => state.observation.waits.length === 3);
-    expect(state.delivery.prompts).toHaveLength(1);
     state.observation.work.set("child", []);
     state.observation.waits[2]!.result.resolve(outcome("idle", "child", "FINAL"));
-    await until(() => state.delivery.prompts.length === 2);
-    expect(state.delivery.prompts[1]).toContain("finished.");
+    await until(() => state.delivery.prompts.length === 3);
+    expect(state.delivery.prompts[2]).toContain("FINAL");
+    expect(state.delivery.prompts[2]).not.toContain(STILL_WORKING);
   });
 
-  test("sends finished when its work drains while it is idle, without another turn", async () => {
+  test("sends the final finish when its work drains while it is idle, without another turn", async () => {
     const state = await scenario();
     await following(state);
     state.observation.work.set("child", []);
@@ -622,6 +646,20 @@ describe("a child that ends its turn while it is still working", () => {
     });
     await until(() => state.delivery.prompts.length === 2);
     expect(state.delivery.prompts[1]).toContain("Agent child (Child) finished.");
+    expect(state.delivery.prompts[1]).not.toContain(STILL_WORKING);
+    state.delivery.acknowledgments[1]!.resolve("steered");
+    await expect.poll(async () => (await state.store.list()).length).toBe(0);
+  });
+
+  test("a work change that leaves work pending sends nothing", async () => {
+    const state = await scenario();
+    await following(state);
+    state.observation.waits[1]!.result.resolve({
+      ...outcome("idle", "child", "Waiting for the build"),
+      workChanged: true,
+    });
+    await until(() => state.observation.waits.length === 3);
+    expect(state.delivery.prompts).toHaveLength(1);
   });
 
   test("ignores a work change before the child's first turn ends", async () => {
@@ -636,21 +674,21 @@ describe("a child that ends its turn while it is still working", () => {
     expect(state.delivery.prompts[0]).toContain("finished.");
   });
 
-  test("restart while following neither repeats the notice nor loses the final finish", async () => {
+  test("restart while following keeps following and still reports the final finish", async () => {
     const first = await scenario();
     await following(first);
     await first.service.close();
     const restarted = await scenario(first.home);
     await until(() => restarted.observation.waits.length === 1);
-    restarted.observation.work.set("child", ["queued messages"]);
-    restarted.observation.waits[0]!.result.resolve(outcome("idle", "child", "Still waiting"));
-    await until(() => restarted.observation.waits.length === 2);
-    expect(restarted.delivery.prompts).toEqual([]);
-    restarted.observation.work.set("child", []);
-    restarted.observation.waits[1]!.result.resolve(outcome("idle", "child", "FINAL"));
+    // A work change only counts once following, so this settles the child after a restart.
+    restarted.observation.waits[0]!.result.resolve({
+      ...outcome("idle", "child", "FINAL"),
+      workChanged: true,
+    });
     await until(() => restarted.delivery.prompts.length === 1);
     expect(restarted.delivery.prompts[0]).toContain("finished.");
     expect(restarted.delivery.prompts[0]).toContain("FINAL");
+    expect(restarted.delivery.prompts[0]).not.toContain(STILL_WORKING);
   });
 
   test("a permission request raised after waking up reaches the parent", async () => {
@@ -676,30 +714,30 @@ describe("a child that ends its turn while it is still working", () => {
     expect(state.delivery.prompts[2]).toContain("Plan approved and done");
   });
 
-  test("a helper waiting on its own delegated agent is followed until that delegation settles", async () => {
+  test("a helper waiting on its own delegated agent reports now and again once it settles", async () => {
     const state = await scenario();
     await state.service.register({ callerAgentId: "parent", childAgentId: "helper" });
     await state.service.register({ callerAgentId: "helper", childAgentId: "sub" });
     await until(() => state.observation.waits.length === 2);
-    const wait = (child: string, index = 0) => state.observation.waitsFor(child)[index]!;
 
-    wait("helper").result.resolve(outcome("idle", "helper", "Waiting for my helper"));
+    wait(state, "helper").result.resolve(outcome("idle", "helper", "Waiting for my helper"));
     await until(() => state.delivery.prompts.length === 1);
-    expect(state.delivery.prompts[0]).toContain("ended its turn but is still working");
-    expect(state.delivery.prompts[0]).toContain("agents it is waiting on");
+    expect(state.delivery.prompts[0]).toContain("Agent helper (Child) finished.");
+    expect(state.delivery.prompts[0]).toContain("It still has agents it is waiting on.");
     state.delivery.acknowledgments[0]!.resolve("steered");
 
-    wait("sub").result.resolve(outcome("idle", "sub", "Sub result"));
+    wait(state, "sub").result.resolve(outcome("idle", "sub", "Sub result"));
     await until(() => state.delivery.prompts.length === 2);
     expect(state.delivery.prompts[1]).toContain("Agent sub (Child) finished.");
     state.delivery.acknowledgments[1]!.resolve("steered");
     await until(() => !state.service.hasPendingForCaller("helper"));
 
     await until(() => state.observation.waitsFor("helper").length === 2);
-    wait("helper", 1).result.resolve(outcome("idle", "helper", "Helper final"));
+    wait(state, "helper", 1).result.resolve(outcome("idle", "helper", "Helper final"));
     await until(() => state.delivery.prompts.length === 3);
     expect(state.delivery.prompts[2]).toContain("Agent helper (Child) finished.");
     expect(state.delivery.prompts[2]).toContain("Helper final");
+    expect(state.delivery.prompts[2]).not.toContain(STILL_WORKING);
   });
 
   test("a followed helper settles when its last delegation ends without reporting to it", async () => {
@@ -711,19 +749,19 @@ describe("a child that ends its turn while it is still working", () => {
       requireParentOwnership: true,
     });
     await until(() => state.observation.waits.length === 2);
-    const wait = (child: string, index = 0) => state.observation.waitsFor(child)[index]!;
 
-    wait("helper").result.resolve(outcome("idle", "helper", "Waiting for my helper"));
+    wait(state, "helper").result.resolve(outcome("idle", "helper", "Waiting for my helper"));
     await until(() => state.delivery.prompts.length === 1);
-    expect(state.delivery.prompts[0]).toContain("ended its turn but is still working");
     state.delivery.acknowledgments[0]!.resolve("steered");
+    await until(() => state.observation.waitsFor("helper").length === 2);
 
     // The sub was detached from the helper, so its result is not reported to the helper.
-    wait("sub").result.resolve(outcome("idle", "sub", "Sub result"));
+    wait(state, "sub").result.resolve(outcome("idle", "sub", "Sub result"));
     await until(() => state.delivery.prompts.length === 2);
     expect(state.delivery.prompts[1]).toContain("Agent helper (Child) finished.");
     expect(state.delivery.prompts[1]).toContain("Waiting for my helper");
-    expect(state.delivery.prompts[1]).not.toContain("Sub result");
+    expect(state.delivery.prompts[1]).not.toContain(STILL_WORKING);
+    expect(state.delivery.prompts.join("\n")).not.toContain("Sub result");
   });
 
   test("agents that only wait on each other settle and both callers hear finished", async () => {
@@ -733,37 +771,40 @@ describe("a child that ends its turn while it is still working", () => {
     // The helper asks its parent a question and waits for the answer.
     await state.service.register({ callerAgentId: "helper", childAgentId: "parent" });
     await until(() => state.observation.waits.length === 2);
-    const wait = (child: string, index = 0) => state.observation.waitsFor(child)[index]!;
 
     state.observation.work.set("parent", ["turn"]);
-    wait("helper").result.resolve(outcome("idle", "helper", "Asked my parent"));
+    wait(state, "helper").result.resolve(outcome("idle", "helper", "Asked my parent"));
     await until(() => state.delivery.prompts.length === 1);
-    expect(state.delivery.prompts[0]).toContain("Agent helper (Child) ended its turn");
+    expect(state.delivery.prompts[0]).toContain("Agent helper (Child) finished.");
+    expect(state.delivery.prompts[0]).toContain(STILL_WORKING);
     state.delivery.acknowledgments[0]!.resolve("steered");
 
     // The parent answers. It waits on the helper, and the helper waits only on it.
     state.observation.work.set("parent", []);
-    wait("parent").result.resolve(outcome("idle", "parent", "The answer"));
+    wait(state, "parent").result.resolve(outcome("idle", "parent", "The answer"));
     await until(() => state.delivery.prompts.length === 2);
     expect(state.delivery.prompts[1]).toContain("Agent parent (Child) finished.");
     expect(state.delivery.prompts[1]).toContain("The answer");
+    expect(state.delivery.prompts[1]).not.toContain(STILL_WORKING);
     state.delivery.acknowledgments[1]!.resolve("steered");
     await until(() => !state.service.hasPendingForCaller("helper"));
 
     await until(() => state.observation.waitsFor("helper").length === 2);
-    wait("helper", 1).result.resolve(outcome("idle", "helper", "Helper final"));
+    wait(state, "helper", 1).result.resolve(outcome("idle", "helper", "Helper final"));
     await until(() => state.delivery.prompts.length === 3);
     expect(state.delivery.prompts[2]).toContain("Agent helper (Child) finished.");
     expect(state.delivery.prompts[2]).toContain("Helper final");
+    expect(state.delivery.prompts[2]).not.toContain(STILL_WORKING);
   });
 
-  test("stops following at the follow limit and says the child is still working", async () => {
+  test("at the follow limit the caller gets a final finished with the child's last reply", async () => {
     const state = await scenario(undefined, 0, 1, 50);
     await following(state);
     await until(() => state.delivery.prompts.length === 2);
-    expect(state.delivery.prompts[1]).toContain("Agent child (Child) is still working");
-    expect(state.delivery.prompts[1]).toContain("This finish subscription has ended");
-    expect(state.delivery.prompts[1]).not.toContain("finished.");
+    expect(state.delivery.prompts[1]).toContain("Agent child (Child) finished.");
+    expect(state.delivery.prompts[1]).toContain("Waiting for the build");
+    expect(state.delivery.prompts[1]).toContain("Paseo stopped following it");
+    expect(state.delivery.prompts[1]).not.toContain(STILL_WORKING);
     state.delivery.acknowledgments[1]!.resolve("steered");
     await expect.poll(async () => (await state.store.list()).length).toBe(0);
   });
@@ -777,4 +818,74 @@ describe("a child that ends its turn while it is still working", () => {
     state.delivery.acknowledgments[1]!.resolve("steered");
     await expect.poll(async () => (await state.store.list()).length).toBe(0);
   });
+});
+
+test("withdrawing a queued message after a restart cancels its completion notice", async () => {
+  const first = await scenario();
+  await first.service.register({ ...intent, messageId: "queued-prompt" });
+  await first.service.close();
+
+  const second = await scenario(first.home);
+  await until(() => second.observation.waits.length === 1);
+  await second.service.withdraw("queued-prompt");
+
+  expect(await second.store.list()).toEqual([]);
+  expect(second.observation.waits[0]!.signal.aborted).toBe(true);
+  expect(second.service.hasPendingForCaller("parent")).toBe(false);
+  expect(second.delivery.prompts).toEqual([]);
+});
+
+test("daemon-level agentMessages.withdraw cancels a pending FinishSubscription via onWithdrawn", async () => {
+  const home = await mkdtemp(join(tmpdir(), "finish-withdraw-"));
+  homes.push(home);
+  const store = createJsonFinishSubscriptionStore(home);
+  const observation = new Observation();
+  const agentMessages = createAgentMessageDelivery({
+    store: createMemoryAgentMessageQueueStore(),
+    isRunning: () => true,
+    dispatch: async () => "turn_started",
+    onError: (error) => {
+      throw error;
+    },
+  });
+  const finishSubscriptions = createFinishSubscriptions({
+    store,
+    messages: () => agentMessages,
+    callerIsActive: async () => true,
+    serverId: "server-1",
+    logger: createTestLogger(),
+    retryDelayMs: 1,
+    open: (record, signal) => observation.open(record, signal),
+    pendingWork: (record) => observation.pendingWork(record),
+  });
+  services.push(finishSubscriptions);
+  const unsubscribeWithdrawn = agentMessages.onWithdrawn(({ id }) =>
+    finishSubscriptions.withdraw(id),
+  );
+
+  try {
+    await finishSubscriptions.start();
+    const messageId = "queued-child-msg";
+    await finishSubscriptions.register({ ...intent, messageId }, true);
+    await agentMessages.enqueue({
+      recipientId: intent.childAgentId,
+      messageId,
+      text: "Investigate failure",
+      source: { kind: "agent-message", agentId: intent.callerAgentId, title: "Parent" },
+      activeTurnBehavior: "queue",
+    });
+
+    expect(await store.list()).toHaveLength(1);
+    expect(finishSubscriptions.hasPendingForCaller(intent.callerAgentId)).toBe(true);
+
+    const withdrawn = await agentMessages.withdraw(intent.childAgentId, messageId);
+    expect(withdrawn.status).toBe("withdrawn");
+
+    await expect.poll(async () => (await store.list()).length).toBe(0);
+    expect(finishSubscriptions.hasPendingForCaller(intent.callerAgentId)).toBe(false);
+    expect(observation.waits).toEqual([]);
+  } finally {
+    unsubscribeWithdrawn();
+    await agentMessages.close();
+  }
 });
