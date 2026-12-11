@@ -528,6 +528,7 @@ describe("selectSubagentsForParent", () => {
         provider: "claude",
         title: "Review child",
         status: "running",
+        workspaceId: "workspace-1",
         backgroundWork: { count: 1 },
         requiresAttention: true,
         attentionReason: "permission",
@@ -557,6 +558,7 @@ describe("selectSubagentsForParent", () => {
         description: null,
         subtitle: null,
         status: "running",
+        workspaceId: "workspace-1",
         backgroundWork: { count: 1 },
         turn: { phase: "idle", cancellationRequestId: null },
         requiresAttention: true,
@@ -581,6 +583,7 @@ describe("selectSubagentsForParent", () => {
       "title",
       "turn",
       "waitingOn",
+      "workspaceId",
     ]);
     expect(rows[0]).not.toHaveProperty("onOpen");
     expect(rows[0]).not.toHaveProperty("model");
