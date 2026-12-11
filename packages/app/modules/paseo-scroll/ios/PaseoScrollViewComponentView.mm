@@ -20,6 +20,18 @@ constexpr CGFloat kGlideSettleVelocityPtPerSec = 1.0;
 constexpr CGFloat kGlideMaxDeltaViewportRatio = 0.5;
 constexpr CGFloat kGlideMaxOffsetViewportRatio = 0.55;
 constexpr CFTimeInterval kGlideMaxFrameDt = 1.0 / 20.0;
+
+// Pure layout Y offset from `view` up to `ancestor`, unaffected by `layer.sublayerTransform`.
+CGFloat layoutOriginYInAncestor(UIView *view, UIView *ancestor)
+{
+  CGFloat y = 0.0;
+  UIView *cursor = view;
+  while (cursor != nil && cursor != ancestor) {
+    y += cursor.frame.origin.y;
+    cursor = cursor.superview;
+  }
+  return (cursor == ancestor) ? y : NAN;
+}
 } // namespace
 
 @class PaseoScrollViewComponentView;
@@ -65,7 +77,7 @@ constexpr CFTimeInterval kGlideMaxFrameDt = 1.0 / 20.0;
  *
  * Silky upward glide during streaming (`paseo-end-pin`). Rather than animating `contentOffset`
  * (which floods JS `onScroll` every frame and fights LegendList / MVCP), `contentOffset` lands
- * immediately at the true native end while `[self contentView].layer.sublayerTransform` compensates
+ * immediately at the true native end while `[self paseoScrollContentView].layer.sublayerTransform` compensates
  * the upward shift and decays back to identity on a critically-damped native spring capped at 60Hz.
  * Neither Fabric (`layer.transform`) nor `RCTScrollViewComponentView` (`containerView.frame` / RTL
  * transform) writes `contentView.layer.sublayerTransform`. The `CADisplayLink` invalidates the
@@ -194,7 +206,7 @@ constexpr CFTimeInterval kGlideMaxFrameDt = 1.0 / 20.0;
       // spring finish decaying smoothly to 0 instead of snapping on finger down.
       _glideOffsetY = residual;
       _allowGlideDuringDrag = YES;
-      [self applyGlideTransformToContentView:[self contentView]];
+      [self applyGlideTransformToContentView:[self paseoScrollContentView]];
       [self ensureGlideDisplayLink];
     }
   }
@@ -213,13 +225,13 @@ constexpr CFTimeInterval kGlideMaxFrameDt = 1.0 / 20.0;
   _glideRefTagBeforeMount = 0;
 
   if ([self isEndPin:_anchorBeforeMount]) {
-    UIView *contentView = [self contentView];
+    UIView *contentView = [self paseoScrollContentView];
     UIView *refView = [self glideReferenceViewInContentView:contentView];
-    if (refView != nil && refView.superview != nil) {
+    CGFloat originY = (refView != nil) ? layoutOriginYInAncestor(refView, contentView) : NAN;
+    if (refView != nil && !std::isnan(originY)) {
       _glideRefViewBeforeMount = refView;
       _glideRefTagBeforeMount = refView.tag;
-      _glideRefOriginYBeforeMount =
-          [refView.superview convertPoint:refView.frame.origin toView:contentView].y;
+      _glideRefOriginYBeforeMount = originY;
       _hadGlideRefBeforeMount = YES;
     }
   }
@@ -289,7 +301,7 @@ constexpr CFTimeInterval kGlideMaxFrameDt = 1.0 / 20.0;
   }
 
   UIScrollView *scrollView = self.scrollView;
-  UIView *contentView = [self contentView];
+  UIView *contentView = [self paseoScrollContentView];
   if (contentView == nil) {
     [self resetGlideImmediate];
     return;
@@ -306,10 +318,10 @@ constexpr CFTimeInterval kGlideMaxFrameDt = 1.0 / 20.0;
     return;
   }
 
-  CGFloat originYAfter =
-      [_glideRefViewBeforeMount.superview convertPoint:_glideRefViewBeforeMount.frame.origin
-                                                toView:contentView]
-          .y;
+  CGFloat originYAfter = layoutOriginYInAncestor(_glideRefViewBeforeMount, contentView);
+  if (std::isnan(originYAfter)) {
+    return;
+  }
   CGFloat screenYBefore = _glideRefOriginYBeforeMount - _offsetBeforeMount.y;
   CGFloat screenYAfter = originYAfter - scrollView.contentOffset.y;
   CGFloat upwardShift = screenYBefore - screenYAfter;
@@ -337,53 +349,59 @@ constexpr CFTimeInterval kGlideMaxFrameDt = 1.0 / 20.0;
   [self ensureGlideDisplayLink];
 }
 
-// Pick the first visible row inside LegendList's items container (`Containers`), falling back to the
-// first visible non-pin subview of `contentView`. Comparing that row's screen Y before and after
-// mount handles short lists (`alignItemsAtEnd` spacer shrinking), crossing the viewport boundary,
-// and long scrollable lists uniformly, while yielding 0 when an offscreen row above the viewport
-// resizes.
+// Pick the first visible rendered row inside `paseoScrollContentView` (skipping `paseo-end-pin`
+// and empty spacer views like `AlignItemsAtEndSpacer` / idle `ListHeaderComponent`). Comparing
+// that row's pure layout Y minus `contentOffset.y` before and after mount handles short lists,
+// crossing the viewport height, and long scrollable lists uniformly, while yielding 0 when an
+// offscreen row above the viewport resizes.
 - (UIView *)glideReferenceViewInContentView:(UIView *)contentView
 {
   if (contentView == nil) {
     return nil;
   }
-  UIView *itemsContainer = nil;
-  NSUInteger bestSubviewCount = 0;
-  UIView *firstVisibleFallback = nil;
   CGFloat offsetY = self.scrollView.contentOffset.y;
+  UIView *bestChild = nil;
+  CGFloat bestChildOriginY = CGFLOAT_MAX;
 
   for (UIView *child in contentView.subviews) {
-    if ([self isEndPin:child] || child.frame.size.height <= 0.5) {
+    if (child.hidden || [self isEndPin:child] || child.frame.size.height <= 0.5) {
       continue;
     }
-    if (child.subviews.count > bestSubviewCount) {
-      bestSubviewCount = child.subviews.count;
-      itemsContainer = child;
+    if (child.subviews.count == 0) {
+      continue;
     }
-    if (firstVisibleFallback == nil && CGRectGetMaxY(child.frame) > offsetY) {
-      firstVisibleFallback = child;
+    if (CGRectGetMaxY(child.frame) > offsetY && child.frame.origin.y < bestChildOriginY) {
+      bestChildOriginY = child.frame.origin.y;
+      bestChild = child;
     }
   }
+  if (bestChild == nil) {
+    return nil;
+  }
 
-  if (itemsContainer != nil) {
-    UIView *bestVisibleRow = nil;
-    CGFloat bestVisibleOriginY = CGFLOAT_MAX;
-    for (UIView *row in itemsContainer.subviews) {
+  // If `bestChild` is an unflattened list-items wrapper spanning multiple rows, descend one level
+  // to pick its first visible row so offscreen growth above the viewport yields upwardShift == 0.
+  if (bestChild.subviews.count >= 2 &&
+      bestChild.frame.size.height > self.scrollView.bounds.size.height * 0.5) {
+    UIView *bestRow = nil;
+    CGFloat bestRowOriginY = CGFLOAT_MAX;
+    CGFloat containerOriginY = bestChild.frame.origin.y;
+    for (UIView *row in bestChild.subviews) {
       if (row.hidden || row.frame.size.height <= 0.5) {
         continue;
       }
-      CGRect rectInContent = [itemsContainer convertRect:row.frame toView:contentView];
-      if (CGRectGetMaxY(rectInContent) > offsetY && rectInContent.origin.y < bestVisibleOriginY) {
-        bestVisibleOriginY = rectInContent.origin.y;
-        bestVisibleRow = row;
+      CGFloat rowTop = containerOriginY + row.frame.origin.y;
+      CGFloat rowBottom = rowTop + row.frame.size.height;
+      if (rowBottom > offsetY && rowTop < bestRowOriginY) {
+        bestRowOriginY = rowTop;
+        bestRow = row;
       }
     }
-    if (bestVisibleRow != nil) {
-      return bestVisibleRow;
+    if (bestRow != nil) {
+      return bestRow;
     }
-    return itemsContainer;
   }
-  return firstVisibleFallback;
+  return bestChild;
 }
 
 - (void)applyGlideTransformToContentView:(UIView *)contentView
@@ -460,7 +478,7 @@ constexpr CFTimeInterval kGlideMaxFrameDt = 1.0 / 20.0;
     return;
   }
 
-  [self applyGlideTransformToContentView:[self contentView]];
+  [self applyGlideTransformToContentView:[self paseoScrollContentView]];
 }
 
 - (void)resetGlideImmediate
@@ -473,7 +491,7 @@ constexpr CFTimeInterval kGlideMaxFrameDt = 1.0 / 20.0;
   _glideOffsetY = 0.0;
   _glideVelocityY = 0.0;
   _allowGlideDuringDrag = NO;
-  UIView *targetView = _glideContentView != nil ? _glideContentView : [self contentView];
+  UIView *targetView = _glideContentView != nil ? _glideContentView : [self paseoScrollContentView];
   if (targetView != nil) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
