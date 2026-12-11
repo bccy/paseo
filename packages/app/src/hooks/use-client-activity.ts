@@ -48,15 +48,6 @@ export function useClientActivity({
   }
   const tracker = trackerRef.current;
 
-  // Track app visibility via AppState (native).
-  useEffect(() => {
-    const subscription = AppState.addEventListener("change", (nextState) => {
-      tracker.notifyAppVisibility(nextState === "active");
-      tracker.sendHeartbeat();
-    });
-    return () => subscription.remove();
-  }, [tracker]);
-
   // Track touches and typing on native, where the DOM listeners below don't exist.
   useEffect(() => {
     if (!isNative) return;
@@ -65,7 +56,6 @@ export function useClientActivity({
       tracker.maybeSendImmediateHeartbeat();
     });
   }, [tracker]);
-
   // Track user activity and visibility on web.
   useEffect(() => {
     if (isNative) return;
@@ -132,34 +122,39 @@ export function useClientActivity({
     tracker.setFocusedTerminalId(focusedTerminalId);
   }, [focusedTerminalId, tracker]);
 
-  // Periodic heartbeat gated by connection status.
+  // Report the visibility transition once, then suspend periodic mobile presence until active.
   useEffect(() => {
-    let intervalId: ReturnType<typeof setInterval> | null = null;
+    let visible = AppState.currentState === "active";
+    if (isNative) tracker.notifyAppVisibility(visible);
+    let intervalId: ReturnType<typeof setInterval> | undefined;
+    let connected = false;
 
-    const start = () => {
-      if (intervalId) clearInterval(intervalId);
-      tracker.sendHeartbeat();
-      intervalId = setInterval(() => tracker.sendHeartbeat(), HEARTBEAT_INTERVAL_MS);
-    };
-
-    const stop = () => {
-      if (intervalId) {
+    const updateInterval = () => {
+      if (connected && (!isNative || visible)) {
+        intervalId ??= setInterval(() => tracker.sendHeartbeat(), HEARTBEAT_INTERVAL_MS);
+      } else {
         clearInterval(intervalId);
-        intervalId = null;
+        intervalId = undefined;
       }
     };
+
+    const appState = AppState.addEventListener("change", (nextState) => {
+      visible = nextState === "active";
+      const { changed } = tracker.notifyAppVisibility(visible);
+      if (changed || !isNative) tracker.sendHeartbeat();
+      updateInterval();
+    });
 
     const unsubscribe = client.subscribeConnectionStatus((state) => {
-      if (state.status === "connected") {
-        start();
-      } else {
-        stop();
-      }
+      connected = state.status === "connected";
+      if (connected && (!isNative || visible)) tracker.sendHeartbeat();
+      updateInterval();
     });
 
     return () => {
+      appState.remove();
       unsubscribe();
-      stop();
+      clearInterval(intervalId);
     };
   }, [client, tracker]);
 }

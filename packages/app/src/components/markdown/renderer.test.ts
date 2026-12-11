@@ -35,6 +35,18 @@ it("recognizes complete known commands in inline code", () => {
   expect(matchCommandLink("/code-review", "inline-code", names)).toBe("/code-review");
 });
 
+it("reuses inline code patterns only when the recognized alternatives match", () => {
+  const first = prepareMarkdownSource("See `src/file.ts`", "/repo").linkRecognition.inlineCode;
+  const next = prepareMarkdownSource("See `src/file.ts` for more.", "/repo").linkRecognition
+    .inlineCode;
+  const other = prepareMarkdownSource("See `src/other.ts`", "/repo").linkRecognition.inlineCode;
+
+  expect(next).toBe(first);
+  expect(next.test("src/file.ts")).toBe(true);
+  expect(other.test("src/file.ts")).toBe(false);
+  expect(other.test("src/other.ts")).toBe(true);
+});
+
 it("resolves authored root-relative links only when the target is a known command", () => {
   const names = new Set(["code-review"]);
   expect(matchCommandLink("/code-review", "markdown", names)).toBe("/code-review");

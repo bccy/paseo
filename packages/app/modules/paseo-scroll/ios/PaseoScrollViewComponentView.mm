@@ -1,14 +1,39 @@
+#import <QuartzCore/QuartzCore.h>
 #import <React/RCTComponentViewFactory.h>
 #import <React/RCTCustomPullToRefreshViewProtocol.h>
 #import <React/RCTScrollViewComponentView.h>
 #import <React/RCTViewComponentView.h>
+#import <UIKit/UIKit.h>
+#import <cmath>
 #import <react/renderer/components/scrollview/ScrollViewProps.h>
 #import <react/renderer/components/scrollview/ScrollViewShadowNode.h>
 
 using namespace facebook::react;
 
+namespace {
+// Critically-damped spring matching team-machine's feed transition (stiffness: 225, damping: 30, mass: 1):
+// zeta = 30 / (2 * sqrt(225)) = 1.0, omega = sqrt(225 / 1) = 15.0 rad/s (~350-400ms settle, zero overshoot).
+constexpr CGFloat kGlideSpringOmega = 15.0;
+constexpr CGFloat kGlideMinDeltaPt = 0.5;
+constexpr CGFloat kGlideSettleOffsetPt = 0.25;
+constexpr CGFloat kGlideSettleVelocityPtPerSec = 1.0;
+constexpr CGFloat kGlideMaxDeltaViewportRatio = 0.5;
+constexpr CGFloat kGlideMaxOffsetViewportRatio = 0.55;
+constexpr CFTimeInterval kGlideMaxFrameDt = 1.0 / 20.0;
+} // namespace
+
+@class PaseoScrollViewComponentView;
+
+// Weak proxy so CADisplayLink never creates a retain cycle with the scroll view.
+@interface PaseoGlideDisplayLinkProxy : NSObject
+@property (nonatomic, weak) PaseoScrollViewComponentView *target;
+- (instancetype)initWithTarget:(PaseoScrollViewComponentView *)target;
+- (void)onDisplayLink:(CADisplayLink *)link;
+@end
+
 /**
- * React Native's scroll view with three maintainVisibleContentPosition corrections.
+ * React Native's scroll view with three maintainVisibleContentPosition corrections, plus a
+ * zero-idle-cost native spring glide while following streaming output (`paseo-end-pin`).
  *
  * An anchor removed by the mount it anchors. React Native picks the anchor before the mount and
  * moves the offset by the anchor's movement after it. When the mount removes that view, its frame
@@ -37,14 +62,61 @@ using namespace facebook::react;
  * https://github.com/react/react-native/issues/58578
  * Remove once https://github.com/react/react-native/pull/58695 ships; it keeps the pre-mount
  * offset and clamps after the adjustment, as this class does.
+ *
+ * Silky upward glide during streaming (`paseo-end-pin`). Rather than animating `contentOffset`
+ * (which floods JS `onScroll` every frame and fights LegendList / MVCP), `contentOffset` lands
+ * immediately at the true native end while `[self contentView].layer.sublayerTransform` compensates
+ * the upward shift and decays back to identity on a critically-damped native spring capped at 60Hz.
+ * Neither Fabric (`layer.transform`) nor `RCTScrollViewComponentView` (`containerView.frame` / RTL
+ * transform) writes `contentView.layer.sublayerTransform`. The `CADisplayLink` invalidates the
+ * instant the spring settles (zero idle frames), and `scrollViewWillBeginDragging:` folds any
+ * residual visual offset back into `contentOffset` so finger takeover is pixel-locked.
  */
+@interface RCTScrollViewComponentView (PaseoScrollViewDelegate) <UIScrollViewDelegate>
+@end
+
 @interface PaseoScrollViewComponentView : RCTScrollViewComponentView
+- (void)stepGlideDisplayLink:(CADisplayLink *)link;
+@end
+
+@implementation PaseoGlideDisplayLinkProxy
+
+- (instancetype)initWithTarget:(PaseoScrollViewComponentView *)target
+{
+  if (self = [super init]) {
+    _target = target;
+  }
+  return self;
+}
+
+- (void)onDisplayLink:(CADisplayLink *)link
+{
+  PaseoScrollViewComponentView *strongTarget = _target;
+  if (strongTarget != nil) {
+    [strongTarget stepGlideDisplayLink:link];
+  } else {
+    [link invalidate];
+  }
+}
+
 @end
 
 @implementation PaseoScrollViewComponentView {
   CGPoint _offsetBeforeMount;
+  CGSize _boundsSizeBeforeMount;
   __weak UIView *_anchorBeforeMount;
   NSInteger _anchorTagBeforeMount;
+  __weak UIView *_glideRefViewBeforeMount;
+  NSInteger _glideRefTagBeforeMount;
+  CGFloat _glideRefOriginYBeforeMount;
+  BOOL _hadGlideRefBeforeMount;
+
+  __weak UIView *_glideContentView;
+  CADisplayLink *_glideDisplayLink;
+  CFTimeInterval _glideLastTimestamp;
+  CGFloat _glideOffsetY;
+  CGFloat _glideVelocityY;
+  BOOL _allowGlideDuringDrag;
 }
 
 // Replaces React Native's class for the ScrollView component. The factory looks a component up the
@@ -78,12 +150,80 @@ using namespace facebook::react;
   return self;
 }
 
+- (void)dealloc
+{
+  [self resetGlideImmediate];
+}
+
+- (void)didMoveToWindow
+{
+  [super didMoveToWindow];
+  if (self.window == nil) {
+    [self resetGlideImmediate];
+  }
+}
+
+- (void)prepareForRecycle
+{
+  [self resetGlideImmediate];
+  [super prepareForRecycle];
+}
+
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView
+{
+  // Dispatch `onScrollBeginDrag` and set `_isUserTriggeredScrolling` before folding any residual
+  // glide offset into `contentOffset`, so JS sees user-scroll ownership before the offset write.
+  [super scrollViewWillBeginDragging:scrollView];
+
+  if (_glideOffsetY > 0.01) {
+    CGFloat minY = -scrollView.adjustedContentInset.top;
+    CGFloat maxY = [self maxOffsetY];
+    CGFloat currentY = scrollView.contentOffset.y;
+    CGFloat targetY = MAX(minY, MIN(maxY, currentY - _glideOffsetY));
+    CGFloat folded = currentY - targetY;
+    CGFloat residual = MAX(0.0, _glideOffsetY - folded);
+
+    if (folded > 0.01) {
+      scrollView.contentOffset = CGPointMake(scrollView.contentOffset.x, targetY);
+    }
+
+    if (residual <= 0.25) {
+      [self resetGlideImmediate];
+    } else {
+      // Short list at top bound cannot fold all residual offset into `contentOffset`; let the
+      // spring finish decaying smoothly to 0 instead of snapping on finger down.
+      _glideOffsetY = residual;
+      _allowGlideDuringDrag = YES;
+      [self applyGlideTransformToContentView:[self contentView]];
+      [self ensureGlideDisplayLink];
+    }
+  }
+}
+
 - (void)mountingTransactionWillMount:(const MountingTransaction &)transaction
                 withSurfaceTelemetry:(const SurfaceTelemetry &)surfaceTelemetry
 {
-  _offsetBeforeMount = self.scrollView.contentOffset;
+  UIScrollView *scrollView = self.scrollView;
+  _offsetBeforeMount = scrollView.contentOffset;
+  _boundsSizeBeforeMount = scrollView.bounds.size;
   _anchorBeforeMount = [self visibleContentAnchor];
   _anchorTagBeforeMount = _anchorBeforeMount.tag;
+  _hadGlideRefBeforeMount = NO;
+  _glideRefViewBeforeMount = nil;
+  _glideRefTagBeforeMount = 0;
+
+  if ([self isEndPin:_anchorBeforeMount]) {
+    UIView *contentView = [self contentView];
+    UIView *refView = [self glideReferenceViewInContentView:contentView];
+    if (refView != nil && refView.superview != nil) {
+      _glideRefViewBeforeMount = refView;
+      _glideRefTagBeforeMount = refView.tag;
+      _glideRefOriginYBeforeMount =
+          [refView.superview convertPoint:refView.frame.origin toView:contentView].y;
+      _hadGlideRefBeforeMount = YES;
+    }
+  }
+
   [super mountingTransactionWillMount:transaction withSurfaceTelemetry:surfaceTelemetry];
 }
 
@@ -93,6 +233,9 @@ using namespace facebook::react;
   // The view registry sets a removed view's tag to 0; a released view reads nil here.
   BOOL isAnchorRemoved = _anchorTagBeforeMount != 0 && _anchorBeforeMount.tag != _anchorTagBeforeMount;
   if (isAnchorRemoved || (self.scrollView.isDragging && [self isEndPin:_anchorBeforeMount])) {
+    if (!_allowGlideDuringDrag) {
+      [self resetGlideImmediate];
+    }
     // Without the content-position props, React Native's mount completes without moving the offset.
     SharedViewProps props = _props;
     _props = ScrollViewShadowNode::defaultSharedProps();
@@ -102,6 +245,7 @@ using namespace facebook::react;
   }
   if (![self didClampOffsetDuringMount]) {
     [super mountingTransactionDidMount:transaction withSurfaceTelemetry:surfaceTelemetry];
+    [self maybeStartStreamGlideAfterMount];
     return;
   }
   UIScrollView *scrollView = self.scrollView;
@@ -111,6 +255,232 @@ using namespace facebook::react;
   if (y != scrollView.contentOffset.y) {
     scrollView.contentOffset = CGPointMake(scrollView.contentOffset.x, y);
   }
+  [self maybeStartStreamGlideAfterMount];
+}
+
+- (BOOL)isStreamGlideEligible
+{
+  UIScrollView *scrollView = self.scrollView;
+  if (![self isEndPin:_anchorBeforeMount]) {
+    return NO;
+  }
+  if (scrollView.isDragging || scrollView.isDecelerating) {
+    return NO;
+  }
+  if (self.window == nil || self.hidden || self.alpha < 0.01) {
+    return NO;
+  }
+  if (UIAccessibilityIsReduceMotionEnabled() || NSProcessInfo.processInfo.isLowPowerModeEnabled) {
+    return NO;
+  }
+  if (!CGSizeEqualToSize(_boundsSizeBeforeMount, scrollView.bounds.size)) {
+    return NO;
+  }
+  return scrollView.bounds.size.height > 1.0;
+}
+
+- (void)maybeStartStreamGlideAfterMount
+{
+  if (![self isStreamGlideEligible]) {
+    if (!_allowGlideDuringDrag) {
+      [self resetGlideImmediate];
+    }
+    return;
+  }
+
+  UIScrollView *scrollView = self.scrollView;
+  UIView *contentView = [self contentView];
+  if (contentView == nil) {
+    [self resetGlideImmediate];
+    return;
+  }
+
+  // Require a valid pre-mount visible reference row so offscreen height changes above the viewport
+  // (where the visible row stays put on screen while `contentOffset.y` grows) produce `upwardShift
+  // == 0` and never trigger a phantom bounce.
+  BOOL refValid = _hadGlideRefBeforeMount && _glideRefTagBeforeMount != 0 &&
+      _glideRefViewBeforeMount != nil && _glideRefViewBeforeMount.tag == _glideRefTagBeforeMount &&
+      _glideRefViewBeforeMount.superview != nil &&
+      [_glideRefViewBeforeMount isDescendantOfView:contentView];
+  if (!refValid) {
+    return;
+  }
+
+  CGFloat originYAfter =
+      [_glideRefViewBeforeMount.superview convertPoint:_glideRefViewBeforeMount.frame.origin
+                                                toView:contentView]
+          .y;
+  CGFloat screenYBefore = _glideRefOriginYBeforeMount - _offsetBeforeMount.y;
+  CGFloat screenYAfter = originYAfter - scrollView.contentOffset.y;
+  CGFloat upwardShift = screenYBefore - screenYAfter;
+
+  CGFloat viewportHeight = scrollView.bounds.size.height;
+  if (upwardShift > viewportHeight * kGlideMaxDeltaViewportRatio) {
+    [self resetGlideImmediate];
+    return;
+  }
+
+  if (upwardShift < -kGlideMinDeltaPt) {
+    // Content collapsed or shrunk; never leave a stale downward visual compensation.
+    [self resetGlideImmediate];
+    return;
+  }
+
+  if (upwardShift < kGlideMinDeltaPt) {
+    return;
+  }
+
+  _allowGlideDuringDrag = NO;
+  CGFloat maxOffset = viewportHeight * kGlideMaxOffsetViewportRatio;
+  _glideOffsetY = MIN(_glideOffsetY + upwardShift, maxOffset);
+  [self applyGlideTransformToContentView:contentView];
+  [self ensureGlideDisplayLink];
+}
+
+// Pick the first visible row inside LegendList's items container (`Containers`), falling back to the
+// first visible non-pin subview of `contentView`. Comparing that row's screen Y before and after
+// mount handles short lists (`alignItemsAtEnd` spacer shrinking), crossing the viewport boundary,
+// and long scrollable lists uniformly, while yielding 0 when an offscreen row above the viewport
+// resizes.
+- (UIView *)glideReferenceViewInContentView:(UIView *)contentView
+{
+  if (contentView == nil) {
+    return nil;
+  }
+  UIView *itemsContainer = nil;
+  NSUInteger bestSubviewCount = 0;
+  UIView *firstVisibleFallback = nil;
+  CGFloat offsetY = self.scrollView.contentOffset.y;
+
+  for (UIView *child in contentView.subviews) {
+    if ([self isEndPin:child] || child.frame.size.height <= 0.5) {
+      continue;
+    }
+    if (child.subviews.count > bestSubviewCount) {
+      bestSubviewCount = child.subviews.count;
+      itemsContainer = child;
+    }
+    if (firstVisibleFallback == nil && CGRectGetMaxY(child.frame) > offsetY) {
+      firstVisibleFallback = child;
+    }
+  }
+
+  if (itemsContainer != nil) {
+    UIView *bestVisibleRow = nil;
+    CGFloat bestVisibleOriginY = CGFLOAT_MAX;
+    for (UIView *row in itemsContainer.subviews) {
+      if (row.hidden || row.frame.size.height <= 0.5) {
+        continue;
+      }
+      CGRect rectInContent = [itemsContainer convertRect:row.frame toView:contentView];
+      if (CGRectGetMaxY(rectInContent) > offsetY && rectInContent.origin.y < bestVisibleOriginY) {
+        bestVisibleOriginY = rectInContent.origin.y;
+        bestVisibleRow = row;
+      }
+    }
+    if (bestVisibleRow != nil) {
+      return bestVisibleRow;
+    }
+    return itemsContainer;
+  }
+  return firstVisibleFallback;
+}
+
+- (void)applyGlideTransformToContentView:(UIView *)contentView
+{
+  if (_glideContentView != nil && _glideContentView != contentView) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _glideContentView.layer.sublayerTransform = CATransform3DIdentity;
+    [CATransaction commit];
+  }
+  _glideContentView = contentView;
+  if (contentView == nil) {
+    return;
+  }
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  contentView.layer.sublayerTransform =
+      (_glideOffsetY > 0.0) ? CATransform3DMakeTranslation(0.0, _glideOffsetY, 0.0) : CATransform3DIdentity;
+  [CATransaction commit];
+}
+
+- (void)ensureGlideDisplayLink
+{
+  if (_glideDisplayLink != nil) {
+    return;
+  }
+  _glideLastTimestamp = 0.0;
+  PaseoGlideDisplayLinkProxy *proxy = [[PaseoGlideDisplayLinkProxy alloc] initWithTarget:self];
+  CADisplayLink *link = [CADisplayLink displayLinkWithTarget:proxy selector:@selector(onDisplayLink:)];
+  if (@available(iOS 15.0, *)) {
+    link.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 60.0f, 60.0f);
+  }
+  [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+  _glideDisplayLink = link;
+}
+
+- (void)stepGlideDisplayLink:(CADisplayLink *)link
+{
+  UIScrollView *scrollView = self.scrollView;
+  BOOL blockedByGesture = !_allowGlideDuringDrag && (scrollView.isDragging || scrollView.isDecelerating);
+  if (self.window == nil || self.hidden || blockedByGesture ||
+      UIAccessibilityIsReduceMotionEnabled() || NSProcessInfo.processInfo.isLowPowerModeEnabled) {
+    [self resetGlideImmediate];
+    return;
+  }
+
+  CFTimeInterval timestamp = link.timestamp;
+  CFTimeInterval dt = (_glideLastTimestamp > 0.0) ? (timestamp - _glideLastTimestamp) : (1.0 / 60.0);
+  _glideLastTimestamp = timestamp;
+  if (dt < 0.0) {
+    dt = 0.0;
+  } else if (dt > kGlideMaxFrameDt) {
+    dt = kGlideMaxFrameDt;
+  }
+
+  // Exact analytical integration for critically-damped spring targeting 0:
+  // x(dt) = (x0 + (v0 + w*x0)*dt) * exp(-w*dt)
+  // v(dt) = (v0 - w*(v0 + w*x0)*dt) * exp(-w*dt)
+  CGFloat decay = (CGFloat)std::exp(-kGlideSpringOmega * dt);
+  CGFloat b = _glideVelocityY + kGlideSpringOmega * _glideOffsetY;
+  _glideOffsetY = (_glideOffsetY + b * dt) * decay;
+  _glideVelocityY = (_glideVelocityY - kGlideSpringOmega * b * dt) * decay;
+
+  if (std::fabs(_glideOffsetY) < kGlideSettleOffsetPt &&
+      std::fabs(_glideVelocityY) < kGlideSettleVelocityPtPerSec) {
+    [self resetGlideImmediate];
+    return;
+  }
+
+  if (_glideOffsetY < 0.0) {
+    _glideOffsetY = 0.0;
+    _glideVelocityY = 0.0;
+    [self resetGlideImmediate];
+    return;
+  }
+
+  [self applyGlideTransformToContentView:[self contentView]];
+}
+
+- (void)resetGlideImmediate
+{
+  if (_glideDisplayLink != nil) {
+    [_glideDisplayLink invalidate];
+    _glideDisplayLink = nil;
+  }
+  _glideLastTimestamp = 0.0;
+  _glideOffsetY = 0.0;
+  _glideVelocityY = 0.0;
+  _allowGlideDuringDrag = NO;
+  UIView *targetView = _glideContentView != nil ? _glideContentView : [self contentView];
+  if (targetView != nil) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    targetView.layer.sublayerTransform = CATransform3DIdentity;
+    [CATransaction commit];
+  }
+  _glideContentView = nil;
 }
 
 // UIKit moved the offset to the new end while the mount set a smaller contentSize. A user scroll

@@ -50,7 +50,7 @@ import { resolveAppClientIdentity } from "@/devices/client-info";
 import { ConnectionOfferSchema, type ConnectionOffer } from "@getpaseo/protocol/connection-offer";
 import { HostConfirmations, type HostConfirmationRequest } from "./host-confirmation";
 import { shouldUseDesktopDaemon } from "@/desktop/daemon/desktop-daemon";
-import { isWeb } from "@/constants/platform";
+import { isNative, isWeb } from "@/constants/platform";
 import { connectToDaemon, getConnectionHelloRejection } from "@/utils/test-daemon-connection";
 import { isPasswordRefusal } from "@/hosts/host-refusal";
 import { getOrCreateClientId } from "@/utils/client-id";
@@ -261,12 +261,12 @@ export interface HostRuntimeStartOptions {
   };
 }
 
-const PROBE_TICK_MS = 2_000;
 const PROBE_STEADY_MS = 10_000;
 const PROBE_MAX_BACKOFF_MS = 30_000;
 const PROBE_INACTIVE_WHILE_ONLINE_INITIAL_MS = 120_000;
 const PROBE_INACTIVE_WHILE_ONLINE_MAX_MS = 30 * 60_000;
 const ACTIVE_RTT_WINDOW_MS = 60_000;
+const PROBE_RECONNECT_GRACE_MS = 10_000;
 const ADAPTIVE_SWITCH_THRESHOLD_MS = 40;
 const ADAPTIVE_SWITCH_MIN_IMPROVEMENT_RATIO = 0.35;
 const MAX_STALE_TIMELINE_PAGE_ATTEMPTS = 3;
@@ -788,7 +788,10 @@ export class HostRuntimeController {
   private activeClient: DaemonClient | null = null;
   private unsubscribeClientStatus: (() => void) | null = null;
   private unsubscribeClientHandlers: (() => void) | null = null;
-  private probeIntervalHandle: ReturnType<typeof setInterval> | null = null;
+  private probeTimer: ReturnType<typeof setTimeout> | undefined;
+  private autoProbe = false;
+  private appVisible = true;
+  private reconnectStartedAt: number | null = null;
   private started = false;
   private connectionFirstSeenAt = new Map<string, number>();
   private connectionLastProbedAt = new Map<string, number>();
@@ -853,6 +856,7 @@ export class HostRuntimeController {
       return;
     }
     this.started = true;
+    this.autoProbe = options?.autoProbe !== false;
     this.trackConnectionFirstSeen();
     if (options?.initialConnection) {
       await this.switchToConnection({
@@ -863,16 +867,7 @@ export class HostRuntimeController {
         return;
       }
     }
-    await this.runProbeCycleNow();
-    // stop() can run while startup is pending; a stopped controller never probes again.
-    if (!this.started) {
-      return;
-    }
-    if (options?.autoProbe !== false) {
-      this.probeIntervalHandle = setInterval(() => {
-        void this.runProbeCycleNow();
-      }, PROBE_TICK_MS);
-    }
+    if (this.appVisible) await this.runProbeCycleNow();
   }
 
   async stop(): Promise<void> {
@@ -880,10 +875,9 @@ export class HostRuntimeController {
     this.switchRequestVersion += 1;
     this.probeRequestVersion += 1;
     this.started = false;
-    if (this.probeIntervalHandle) {
-      clearInterval(this.probeIntervalHandle);
-      this.probeIntervalHandle = null;
-    }
+    this.reconnectStartedAt = null;
+    clearTimeout(this.probeTimer);
+    this.probeTimer = undefined;
     if (this.unsubscribeClientStatus) {
       this.unsubscribeClientStatus();
       this.unsubscribeClientStatus = null;
@@ -968,7 +962,7 @@ export class HostRuntimeController {
       if (!this.isCurrentHostUpdate(updateVersion)) return;
     }
     if (!this.isCurrentHostUpdate(updateVersion)) return;
-    await this.runProbeCycleNow();
+    if (this.appVisible) await this.runProbeCycleNow();
   }
 
   ensureConnected(options?: { verify?: boolean }): void {
@@ -991,7 +985,14 @@ export class HostRuntimeController {
     await this.probeCycleInFlight;
     if (!this.started || this.snapshot.connectionStatus === "online") return;
     for (const route of routes) this.connectionLastProbedAt.delete(route.id);
-    await this.runProbeCycleNow();
+    if (this.appVisible) await this.runProbeCycleNow();
+  }
+
+  setAppVisible(visible: boolean): void {
+    this.appVisible = visible;
+    this.activeClient?.setLivenessSuspended(!visible);
+    if (visible) this.ensureConnected({ verify: true });
+    this.scheduleNextProbe();
   }
 
   markAgentDirectorySyncLoading(): void {
@@ -1103,13 +1104,68 @@ export class HostRuntimeController {
       return this.probeCycleInFlight;
     }
 
+    clearTimeout(this.probeTimer);
+    this.probeTimer = undefined;
     const cycle = this.runProbeCycle().finally(() => {
       if (this.probeCycleInFlight === cycle) {
         this.probeCycleInFlight = null;
+        this.scheduleNextProbe();
       }
     });
     this.probeCycleInFlight = cycle;
     return cycle;
+  }
+
+  private probeDueAt(connectionId: string, now: number): number {
+    if (this.refusedConnectionIds.has(connectionId)) return Infinity;
+    const lastProbed = this.connectionLastProbedAt.get(connectionId);
+    if (lastProbed === undefined) return now;
+    if (this.reconnectStartedAt !== null && lastProbed <= this.reconnectStartedAt) {
+      // Let the existing socket recover first. After this deadline, sample alternatives
+      // even if a probe was recently run while the host was still online.
+      return this.reconnectStartedAt + PROBE_RECONNECT_GRACE_MS;
+    }
+    const isOnline = this.snapshot.connectionStatus === "online";
+    const activeConnectionId = this.snapshot.activeConnectionId;
+    const hasActiveOnlineConnection = isOnline && activeConnectionId !== null;
+    const firstSeenAt = this.connectionFirstSeenAt.get(connectionId) ?? now;
+    const inactiveOnlineIntervalMs = this.inactiveOnlineProbeIntervalMs();
+    const intervalAt = (time: number) =>
+      probeIntervalForConnection(
+        firstSeenAt,
+        isOnline && connectionId === activeConnectionId,
+        hasActiveOnlineConnection,
+        inactiveOnlineIntervalMs,
+        time,
+      );
+    let dueAt = Math.max(now, lastProbed + intervalAt(now));
+    // A deadline can land in a slower backoff tier than the one in effect now.
+    let nextDueAt = lastProbed + intervalAt(dueAt);
+    while (nextDueAt > dueAt) {
+      dueAt = nextDueAt;
+      nextDueAt = lastProbed + intervalAt(dueAt);
+    }
+    return dueAt;
+  }
+
+  private scheduleNextProbe(): void {
+    clearTimeout(this.probeTimer);
+    this.probeTimer = undefined;
+    if (!this.started || !this.autoProbe || !this.appVisible || this.probeCycleInFlight) return;
+
+    const now = performance.now();
+    let dueAt = Infinity;
+    for (const connection of this.host.connections) {
+      dueAt = Math.min(dueAt, this.probeDueAt(connection.id, now));
+    }
+    if (dueAt === Infinity) return;
+    this.probeTimer = setTimeout(
+      () => {
+        this.probeTimer = undefined;
+        if (this.started && this.appVisible) void this.runProbeCycleNow();
+      },
+      Math.max(0, Math.ceil(dueAt - now)),
+    );
   }
 
   private async runProbeCycle(): Promise<void> {
@@ -1129,26 +1185,9 @@ export class HostRuntimeController {
     const now = performance.now();
     const isOnline = this.snapshot.connectionStatus === "online";
     const activeConnectionId = this.snapshot.activeConnectionId;
-    const hasActiveOnlineConnection = isOnline && activeConnectionId !== null;
-
-    const inactiveOnlineIntervalMs = this.inactiveOnlineProbeIntervalMs();
-    const connectionsToProbe = this.host.connections.filter((connection) => {
-      if (this.refusedConnectionIds.has(connection.id)) return false;
-      const lastProbed = this.connectionLastProbedAt.get(connection.id);
-      if (lastProbed == null) {
-        return true;
-      }
-      const firstSeen = this.connectionFirstSeenAt.get(connection.id) ?? now;
-      const isActiveOnline = isOnline && connection.id === activeConnectionId;
-      const interval = probeIntervalForConnection(
-        firstSeen,
-        isActiveOnline,
-        hasActiveOnlineConnection,
-        inactiveOnlineIntervalMs,
-        now,
-      );
-      return now - lastProbed >= interval;
-    });
+    const connectionsToProbe = this.host.connections.filter(
+      (connection) => this.probeDueAt(connection.id, now) <= now,
+    );
 
     if (connectionsToProbe.length === 0) {
       return;
@@ -1244,7 +1283,7 @@ export class HostRuntimeController {
         return;
       }
 
-      if (this.isConnectionUnavailable(currentActiveConnectionId, activeProbe)) {
+      if (this.canFailOverFrom(currentActiveConnectionId, activeProbe)) {
         const nextConnectionId = selectBestConnection({
           candidates: buildConnectionCandidates(this.host),
           probeByConnectionId,
@@ -1495,11 +1534,16 @@ export class HostRuntimeController {
     this.updateSnapshot({ probeByConnectionId: new Map(probeByConnectionId) });
   }
 
-  private isConnectionUnavailable(
+  private canFailOverFrom(
     connectionId: string,
     probe: ConnectionProbeState | null | undefined,
   ): boolean {
-    return probe?.status === "unavailable" || this.refusedConnectionIds.has(connectionId);
+    if (this.refusedConnectionIds.has(connectionId)) return true;
+    return (
+      probe?.status === "unavailable" &&
+      (this.reconnectStartedAt === null ||
+        performance.now() >= this.reconnectStartedAt + PROBE_RECONNECT_GRACE_MS)
+    );
   }
 
   private updateSnapshot(patch: HostRuntimeSnapshotPatch): void {
@@ -1738,6 +1782,8 @@ export class HostRuntimeController {
     this.activeClient = client;
     this.clearActiveRttSamples();
     this.resetInactiveOnlineProbeBackoff();
+    this.reconnectStartedAt = null;
+    if (!this.appVisible) client.setLivenessSuspended(true);
     this.applyConnectionEvent({
       type: "select_connection",
       connectionId: connection.id,
@@ -1811,6 +1857,8 @@ export class HostRuntimeController {
     this.activeClient = replacement;
     this.clearActiveRttSamples();
     this.resetInactiveOnlineProbeBackoff();
+    this.reconnectStartedAt = null;
+    if (!this.appVisible) replacement.setLivenessSuspended(true);
     this.applyConnectionEvent({
       type: "select_connection",
       connectionId: target.id,
@@ -1839,7 +1887,16 @@ export class HostRuntimeController {
         });
         return;
       }
-      if (state.status === "connected") this.learnRelaySecurity(client, connection.id);
+      if (state.status === "connected") {
+        this.reconnectStartedAt = null;
+        this.learnRelaySecurity(client, connection.id);
+      } else if (
+        this.snapshot.connectionStatus === "online" &&
+        (state.status === "connecting" ||
+          (state.status === "disconnected" && state.nextRetryAt !== undefined))
+      ) {
+        this.reconnectStartedAt = performance.now();
+      }
       // Switch evidence belongs to the socket it was measured against.
       if (state.status !== "connected") {
         this.resetSwitchCandidate();
@@ -1853,6 +1910,7 @@ export class HostRuntimeController {
         client,
         helloRejection: null,
       });
+      this.scheduleNextProbe();
     });
   }
 
@@ -2039,6 +2097,7 @@ interface AgentDirectoryRefreshInput {
 
 export class HostRuntimeStore {
   private controllers = new Map<string, HostRuntimeController>();
+  private appVisible = true;
   private hostObservations = new Map<
     string,
     { client: DaemonClient; observation: OwnedSubscription<HostDirectory>; unsubscribe: () => void }
@@ -2897,6 +2956,7 @@ export class HostRuntimeStore {
         onReconcileServerId: (oldId, newId) => this.reconcileServerId(oldId, newId),
         onRelayProtectedSecurityNegotiated: (pin) => void this.pinRelayProtectedSecurity(pin),
       });
+      if (!this.appVisible) controller.setAppVisible(false);
       this.controllers.set(host.serverId, controller);
       useSessionStore.getState().initializeSession(host.serverId, null);
       this.startDirectory(host.serverId, controller);
@@ -3179,14 +3239,14 @@ export class HostRuntimeStore {
   }
 
   setAppVisible(visible: boolean): void {
-    // Keep normal reconnect backoff running while hidden, for as long as the OS
-    // lets us execute. Foregrounding bypasses that backoff without closing healthy sockets.
+    // Background suspension is a mobile lifecycle policy.
+    if (isNative || visible) {
+      this.appVisible = visible;
+      for (const controller of this.controllers.values()) controller.setAppVisible(visible);
+    }
     if (!visible) {
       void this.replicaCache.flush();
-      return;
     }
-
-    this.ensureConnectedAll({ verify: true });
   }
 
   runProbeCycleNow(serverId?: string, options?: { clearRefusals?: boolean }): Promise<void> {

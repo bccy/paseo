@@ -17,15 +17,13 @@ export function createHistoryStartSettleScheduler(input: {
 
   const tick = () => {
     input.onFrame?.();
-    if (!input.isSettling()) {
+    if (!input.isSettling() || input.isLoading()) {
       frameId = null;
       remainingFrames = 0;
       return;
     }
-    if (input.isLoading() || remainingFrames > 0) {
-      if (!input.isLoading()) {
-        remainingFrames -= 1;
-      }
+    if (remainingFrames > 0) {
+      remainingFrames -= 1;
       frameId = input.requestFrame(tick);
       return;
     }
@@ -35,7 +33,7 @@ export function createHistoryStartSettleScheduler(input: {
 
   return {
     schedule() {
-      if (frameId !== null) {
+      if (frameId !== null || !input.isSettling() || input.isLoading()) {
         return;
       }
       remainingFrames = input.settleFrames;

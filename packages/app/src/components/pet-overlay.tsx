@@ -43,10 +43,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, StyleSheet, useWindowDimensions, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
+  cancelAnimation,
   Easing,
   runOnJS,
   useAnimatedReaction,
   useAnimatedStyle,
+  useReducedMotion,
   useSharedValue,
   withRepeat,
   withSequence,
@@ -57,6 +59,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useShallow } from "zustand/shallow";
 import { resolveFocusedChatTarget } from "@/composer/focused-chat-target";
 import { useToast } from "@/contexts/toast-context";
+import { useAppVisible } from "@/hooks/use-app-visible";
 import { KeyboardTranslateView, useKeyboardShift } from "@/keyboard/shift";
 import { useDraftStore } from "@/stores/draft-store";
 import {
@@ -70,14 +73,18 @@ import { useWorkspaceTabSwitcherStore } from "@/stores/workspace-tab-switcher-st
 import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
 import type { AgentToolCallData, StreamItem, TodoEntry, UserMessageItem } from "@/types/stream";
 import {
+  CELEBRATION_WINDOW_MS,
+  IDLE_RANDOM_HOLD_MS,
   IDLE_RANDOM_MAX_MS,
   IDLE_RANDOM_MIN_MS,
+  KEYWORD_POSE_WINDOW_MS,
   KEYWORD_POSES,
   PAT_HOLD_MS,
   PEEK_POSES,
   PICK_UP_HOLD_MS,
   PICK_UP_POSE,
   POSE_ASSETS,
+  TOOL_POSE_WINDOW_MS,
   celebrationPose,
   clampToBounds,
   isIdleSeriesPose,
@@ -241,8 +248,26 @@ const HIDDEN_ROUTES = new Set(["/welcome", "/pair-scan", "/open-project"]);
 const BREATHE_PX = 4 * ART_TO_SCREEN * 2;
 const HOP_PX = 8 * ART_TO_SCREEN * 2;
 
-/** State machine tick. */
-const TICK_MS = 500;
+/**
+ * Maximum idle poll ceiling for the pose state machine when no short-lived
+ * reaction window (pat / drag / success / curious / tool / keyword / celebration)
+ * is pending. Covers AFK / night-hour transitions without waking JS at 2Hz.
+ */
+const IDLE_FALLBACK_TICK_MS = 15_000;
+/** Success / curious reaction windows owned by `whale-moe-core.js`. */
+const CORE_SUCCESS_WINDOW_MS = 2_100;
+const CORE_CURIOUS_WINDOW_MS = 6_100;
+const CORE_AFK_WINDOW_MS = 180_050;
+/** Extra buffer past `SETTLE_MS` before cancelling damped-to-zero idle loops. */
+const PEEK_SETTLE_CANCEL_DELAY_MS = SETTLE_MS + 32;
+
+/**
+ * Module-level continuity caches so unmounting `PetOverlayContent` on hidden
+ * routes (`/welcome`, `/pair-scan`, `/open-project`) never flashes the pet at
+ * the default corner on return or replays recent keyword reactions.
+ */
+let cachedPetPosition: StoredPetPosition | null = null;
+const cachedKeywordUserAtByAgent = new Map<string, number>();
 /**
  * A user message older than this did not just arrive (it came from timeline
  * hydration on launch), so it must not trigger a keyword / meme reaction.
@@ -341,10 +366,11 @@ function lastActivityOf(session: SessionState, agentId: string): number {
 function pickActiveAgent(state: PetStoreSource): ActiveAgent | null {
   let focusedBest: ActiveAgent | null = null;
   let focusedAt = Number.NEGATIVE_INFINITY;
-  let recentBest: ActiveAgent | null = null;
-  let recentAt = Number.NEGATIVE_INFINITY;
+  const sessions = Object.values(state.sessions);
 
-  for (const session of Object.values(state.sessions)) {
+  // Fast path: most sessions have a focused agent; avoid scanning every agent in
+  // every session on every streamed token when a focused conversation exists.
+  for (const session of sessions) {
     const focusedId = session.focusedAgentId;
     if (focusedId !== null && session.agents.has(focusedId)) {
       const at = lastActivityOf(session, focusedId);
@@ -353,6 +379,12 @@ function pickActiveAgent(state: PetStoreSource): ActiveAgent | null {
         focusedBest = { session, agentId: focusedId };
       }
     }
+  }
+  if (focusedBest !== null) return focusedBest;
+
+  let recentBest: ActiveAgent | null = null;
+  let recentAt = Number.NEGATIVE_INFINITY;
+  for (const session of sessions) {
     for (const agent of session.agents.values()) {
       if (agent.archivedAt || agent.parentAgentId) continue;
       const at = (agent.lastActivityAt ?? agent.updatedAt).getTime();
@@ -363,7 +395,7 @@ function pickActiveAgent(state: PetStoreSource): ActiveAgent | null {
     }
   }
 
-  return focusedBest ?? recentBest;
+  return recentBest;
 }
 
 interface AgentToolMoment {
@@ -503,9 +535,16 @@ function toolFields(tools: {
   };
 }
 
+const keywordMatchCache = new WeakMap<UserMessageItem, string | null>();
+
 /** The keyword id for the newest user message, or `null` when nothing matched. */
 function keywordIdOf(userMessage: UserMessageItem | null): string | null {
-  return userMessage === null ? null : core.matchKeyword(userMessage.text, true);
+  if (userMessage === null) return null;
+  const cached = keywordMatchCache.get(userMessage);
+  if (cached !== undefined) return cached;
+  const matched = core.matchKeyword(userMessage.text, true);
+  keywordMatchCache.set(userMessage, matched);
+  return matched;
 }
 
 function selectPetActivity(state: PetStoreSource): PetActivity {
@@ -584,10 +623,17 @@ function selectMostRecentTodoList(state: PetStoreSource): TodoListSnapshot | nul
 }
 
 export function PetOverlay() {
+  const pathname = usePathname();
+  if (HIDDEN_ROUTES.has(pathname)) return null;
+  return <PetOverlayContent />;
+}
+
+function PetOverlayContent() {
   const { width, height } = useWindowDimensions();
   const { top: topInset, bottom: bottomInset } = useSafeAreaInsets();
   const toast = useToast();
-  const pathname = usePathname();
+  const appVisible = useAppVisible();
+  const reduceMotion = useReducedMotion();
 
   // The active conversation's running/recent tool call, user message, thought
   // and agent state — every signal below is scoped to this agent.
@@ -698,7 +744,7 @@ export function PetOverlay() {
    * timestamp happened to match. Keying on the agent makes "new" mean "this agent's
    * newest message advanced".
    */
-  const lastKeywordUserAtByAgentRef = useRef(new Map<string, number>());
+  const lastKeywordUserAtByAgentRef = useRef(cachedKeywordUserAtByAgent);
   /** Set on the open -> closed turn edge; the module shows success for 2s. */
   const successAtRef = useRef(0);
   /** Set on a fresh user message / attention rising edge (6s curious window). */
@@ -806,9 +852,10 @@ export function PetOverlay() {
     idleRandomRef.current = null;
   }, [activity.recentToolAt]);
 
-  // Idle variety: every 3-5 minutes, if the pet has been genuinely quiet, swap
-  // in a daily-life / meme standee. Art only — no dialogue is displayed.
+  // Idle variety: every 3-5 minutes while foregrounded, if the pet has been
+  // genuinely quiet, swap in a daily-life / meme standee. Art only — no dialogue.
   useEffect(() => {
+    if (!appVisible) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => {
       const delay = IDLE_RANDOM_MIN_MS + Math.random() * (IDLE_RANDOM_MAX_MS - IDLE_RANDOM_MIN_MS);
@@ -821,6 +868,7 @@ export function PetOverlay() {
           Date.now() - lastActivity >= IDLE_RANDOM_MIN_MS
         ) {
           idleRandomRef.current = { pose: pickIdleRandomPose(), pickedAt: Date.now() };
+          schedulePoseEvaluationRef.current?.();
         }
         schedule();
       }, delay);
@@ -829,83 +877,139 @@ export function PetOverlay() {
     return () => {
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, []);
+  }, [appVisible]);
 
-  // ---- state machine tick --------------------------------------------------
-  useEffect(() => {
-    const timer = setInterval(() => {
-      const now = Date.now();
-      const activityNow = activityRef.current;
-      // `thinking` = a thought is streaming in the open turn.
-      const thinking = activityNow.thought;
-      // A pending permission is the agent waiting on the user; it must win over
-      // the round-level busy fallback below so `waiting` is actually visible.
-      const waiting = activityNow.hasPendingPermission;
-      // `tool` = a tool is executing right now, OR the turn is open and the
-      // agent is neither thinking nor waiting (pure text generation). The
-      // fallback is what keeps the pet in the "working" standee for a whole
-      // turn instead of dropping to idle between tool calls.
-      const tool =
-        !waiting && (activityNow.runningToolName !== null || (activityNow.turnOpen && !thinking));
-      if (activityNow.turnOpen) {
-        // Keep the "last activity" clock fresh while the turn is open, so she
-        // does not drop straight into the AFK pose when the turn ends.
-        lastStreamActivityRef.current = now;
+  // ---- state machine evaluation (event-driven + exact deadline timer) ------
+  const poseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const schedulePoseEvaluationRef = useRef<(() => void) | null>(null);
+
+  const evaluatePoseAndSchedule = useCallback(() => {
+    if (poseTimerRef.current !== null) {
+      clearTimeout(poseTimerRef.current);
+      poseTimerRef.current = null;
+    }
+    if (!appVisible) return;
+
+    const now = Date.now();
+    const activityNow = activityRef.current;
+    // `thinking` = a thought is streaming in the open turn.
+    const thinking = activityNow.thought;
+    // A pending permission is the agent waiting on the user; it must win over
+    // the round-level busy fallback below so `waiting` is actually visible.
+    const waiting = activityNow.hasPendingPermission;
+    // `tool` = a tool is executing right now, OR the turn is open and the
+    // agent is neither thinking nor waiting (pure text generation). The
+    // fallback is what keeps the pet in the "working" standee for a whole
+    // turn instead of dropping to idle between tool calls.
+    const tool =
+      !waiting && (activityNow.runningToolName !== null || (activityNow.turnOpen && !thinking));
+    if (activityNow.turnOpen) {
+      // Keep the "last activity" clock fresh while the turn is open, so she
+      // does not drop straight into the AFK pose when the turn ends.
+      lastStreamActivityRef.current = now;
+    }
+    const next = core.computeState(
+      stateRef.current,
+      {
+        tool,
+        thinking,
+        waiting,
+        error: activityNow.agentError,
+        curiousAt: curiousAtRef.current,
+        successAt: successAtRef.current,
+        denseCode: false,
+        petDisabled: false,
+        // A pat resets the upstream idle clock; an open turn does too, so she
+        // does not doze off while the agent is still working.
+        lastInteraction: activityNow.turnOpen
+          ? now
+          : Math.max(lastInteractionRef.current, lastStreamActivityRef.current),
+      },
+      now,
+      Math.random,
+    );
+    stateRef.current = next;
+    const pose = resolveOverlayPose({
+      now,
+      hour: new Date(now).getHours(),
+      statePose: next.pose,
+      dragging: now < dragUntilRef.current,
+      pat: patPoseRef.current,
+      // Two separate inputs: the running tool (no recency window) and the
+      // newest call of any status (the 60s "just finished" window).
+      tool:
+        activityNow.runningToolName === null
+          ? null
+          : {
+              pose: resolveToolPose(activityNow.runningToolName, activityNow.runningToolCommand),
+              at: activityNow.runningToolAt,
+            },
+      recentTool:
+        activityNow.recentToolName === null
+          ? null
+          : {
+              pose: resolveToolPose(activityNow.recentToolName, activityNow.recentToolCommand),
+              at: activityNow.recentToolAt,
+            },
+      keyword: keywordPoseRef.current,
+      celebration: celebrationRef.current,
+      idleRandom: idleRandomRef.current,
+    });
+    setPetPose((current) => (current === pose ? current : pose));
+
+    // Schedule next evaluation at the earliest active pose-window expiry,
+    // falling back to a calm idle cadence instead of polling at 2Hz.
+    let nextDelay = IDLE_FALLBACK_TICK_MS;
+    const considerDeadline = (deadlineMs: number) => {
+      if (!Number.isFinite(deadlineMs)) return;
+      const remaining = deadlineMs - now;
+      if (remaining > 0 && remaining < nextDelay) {
+        nextDelay = remaining;
       }
-      const next = core.computeState(
-        stateRef.current,
-        {
-          tool,
-          thinking,
-          waiting,
-          error: activityNow.agentError,
-          curiousAt: curiousAtRef.current,
-          successAt: successAtRef.current,
-          denseCode: false,
-          petDisabled: false,
-          // A pat resets the upstream idle clock; an open turn does too, so she
-          // does not doze off while the agent is still working.
-          lastInteraction: activityNow.turnOpen
-            ? now
-            : Math.max(lastInteractionRef.current, lastStreamActivityRef.current),
-        },
-        now,
-        Math.random,
-      );
-      stateRef.current = next;
-      const pose = resolveOverlayPose({
-        now,
-        hour: new Date(now).getHours(),
-        statePose: next.pose,
-        dragging: now < dragUntilRef.current,
-        pat: patPoseRef.current,
-        // Two separate inputs: the running tool (no recency window) and the
-        // newest call of any status (the 60s "just finished" window).
-        tool:
-          activityNow.runningToolName === null
-            ? null
-            : {
-                pose: resolveToolPose(activityNow.runningToolName, activityNow.runningToolCommand),
-                at: activityNow.runningToolAt,
-              },
-        recentTool:
-          activityNow.recentToolName === null
-            ? null
-            : {
-                pose: resolveToolPose(activityNow.recentToolName, activityNow.recentToolCommand),
-                at: activityNow.recentToolAt,
-              },
-        keyword: keywordPoseRef.current,
-        celebration: celebrationRef.current,
-        idleRandom: idleRandomRef.current,
-      });
-      // Repaint only when the standee actually changes; the state machine ticks
-      // every 500ms and the pose layer keeps updating, so this comparison is what
-      // keeps the overlay from re-rendering constantly.
-      setPetPose((current) => (current === pose ? current : pose));
-    }, TICK_MS);
-    return () => clearInterval(timer);
-  }, []);
+    };
+    if (patPoseRef.current !== null) considerDeadline(patPoseRef.current.until + 16);
+    if (Number.isFinite(dragUntilRef.current)) considerDeadline(dragUntilRef.current + 16);
+    if (successAtRef.current > 0) considerDeadline(successAtRef.current + CORE_SUCCESS_WINDOW_MS);
+    if (curiousAtRef.current > 0) considerDeadline(curiousAtRef.current + CORE_CURIOUS_WINDOW_MS);
+    if (activityNow.recentToolAt > 0) {
+      considerDeadline(activityNow.recentToolAt + TOOL_POSE_WINDOW_MS + 50);
+    }
+    if (keywordPoseRef.current !== null) {
+      considerDeadline(keywordPoseRef.current.at + KEYWORD_POSE_WINDOW_MS + 50);
+    }
+    if (celebrationRef.current !== null) {
+      considerDeadline(celebrationRef.current.at + CELEBRATION_WINDOW_MS + 50);
+    }
+    if (idleRandomRef.current !== null) {
+      considerDeadline(idleRandomRef.current.pickedAt + IDLE_RANDOM_HOLD_MS + 50);
+    }
+    const lastActiveAt = activityNow.turnOpen
+      ? now
+      : Math.max(lastInteractionRef.current, lastStreamActivityRef.current);
+    considerDeadline(lastActiveAt + CORE_AFK_WINDOW_MS);
+    const nextLocalHour = new Date(now);
+    nextLocalHour.setMinutes(60, 0, 0);
+    considerDeadline(nextLocalHour.getTime() + 50);
+    poseTimerRef.current = setTimeout(
+      () => {
+        poseTimerRef.current = null;
+        schedulePoseEvaluationRef.current?.();
+      },
+      Math.max(50, Math.ceil(nextDelay)),
+    );
+  }, [appVisible]);
+
+  schedulePoseEvaluationRef.current = evaluatePoseAndSchedule;
+
+  useEffect(() => {
+    evaluatePoseAndSchedule();
+    return () => {
+      if (poseTimerRef.current !== null) {
+        clearTimeout(poseTimerRef.current);
+        poseTimerRef.current = null;
+      }
+    };
+  }, [evaluatePoseAndSchedule, activity, todoTally]);
 
   // Motion drivers. `breathe` and `sway` loop forever; `hop` is a one-shot
   // retriggered by a tap. A pose change is a cross-fade inside the `Image`, not a
@@ -1069,31 +1173,6 @@ export function PetOverlay() {
     bottomPeekXShared.value = bottomPeekX;
   }, [boundsShared, bottomPeekXShared, minX, maxX, minY, maxY, bottomPeekX]);
 
-  // Upstream soft set: wm-breathe (-4px over 3.4s) and wm-sway (0 -> 1.2deg / 6s).
-  useEffect(() => {
-    breathe.value = withRepeat(
-      withTiming(1, { duration: 1700, easing: Easing.inOut(Easing.quad) }),
-      -1,
-      true,
-    );
-    sway.value = withRepeat(
-      withTiming(1, { duration: 6000, easing: Easing.inOut(Easing.sin) }),
-      -1,
-      true,
-    );
-  }, [breathe, sway]);
-
-  const persist = useCallback((nextX: number, nextY: number, edge: PeekEdge | null) => {
-    // A full-body position is written without the field at all, so a build from
-    // before the edge feature reads the same record unchanged.
-    const stored: StoredPetPosition =
-      edge === null ? { x: nextX, y: nextY, edge: null } : { x: nextX, y: nextY, edge };
-    void AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(stored)).catch(() => {
-      // Persisting a pet position is best-effort: a failure only costs the
-      // position on the next launch.
-    });
-  }, []);
-
   /**
    * The peek edge as React state, for the standee the renderer draws.
    *
@@ -1106,7 +1185,67 @@ export function PetOverlay() {
    * handler. Nothing writes the shared value from here, so a slow JS render can
    * never overwrite an edge the gesture already chose.
    */
-  const [peekEdge, setPeekEdge] = useState<PeekEdge | null>(null);
+  const [peekEdge, setPeekEdge] = useState<PeekEdge | null>(() => cachedPetPosition?.edge ?? null);
+  // While hanging off an edge, `idle = 1 - peekWeight.value` reaches 0 after
+  // `SETTLE_MS`, so `breathe` and `sway` contribute literally 0px / 0deg.
+  // Cancelling both infinite loops once settled eliminates permanent UI-thread
+  // frame ticks with zero visual difference.
+  const [isPeekSettled, setIsPeekSettled] = useState<boolean>(
+    () => (cachedPetPosition?.edge ?? null) !== null,
+  );
+  useEffect(() => {
+    if (peekEdge === null) {
+      setIsPeekSettled(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setIsPeekSettled(true);
+    }, PEEK_SETTLE_CANCEL_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [peekEdge]);
+
+  // Upstream soft set: wm-breathe (-4px over 3.4s) and wm-sway (0 -> 1.2deg / 6s).
+  // Paused whenever the app is backgrounded, Reduce Motion is enabled, or the
+  // pet is fully settled on a peek edge (where `idle === 0`).
+  const shouldRunIdleMotion = appVisible && !reduceMotion && !isPeekSettled;
+  useEffect(() => {
+    if (!shouldRunIdleMotion) {
+      cancelAnimation(breathe);
+      cancelAnimation(sway);
+      breathe.value = 0;
+      sway.value = 0;
+      return;
+    }
+    breathe.value = 0;
+    sway.value = 0;
+    breathe.value = withRepeat(
+      withTiming(1, { duration: 1700, easing: Easing.inOut(Easing.quad) }),
+      -1,
+      true,
+    );
+    sway.value = withRepeat(
+      withTiming(1, { duration: 6000, easing: Easing.inOut(Easing.sin) }),
+      -1,
+      true,
+    );
+    return () => {
+      cancelAnimation(breathe);
+      cancelAnimation(sway);
+    };
+  }, [breathe, sway, shouldRunIdleMotion]);
+
+  const persist = useCallback((nextX: number, nextY: number, edge: PeekEdge | null) => {
+    // A full-body position is written without the field at all, so a build from
+    // before the edge feature reads the same record unchanged.
+    const stored: StoredPetPosition =
+      edge === null ? { x: nextX, y: nextY, edge: null } : { x: nextX, y: nextY, edge };
+    cachedPetPosition = stored;
+    void AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(stored)).catch(() => {
+      // Persisting a pet position is best-effort: a failure only costs the
+      // position on the next launch.
+    });
+  }, []);
+
   /**
    * The edge, in a form the gesture worklets can actually read.
    *
@@ -1148,16 +1287,34 @@ export function PetOverlay() {
     [],
   );
 
-  // Restore the stored position once on mount.
-  //
-  // The record keeps its old meaning: `x`/`y` are the resting cell of a full-body
-  // pet, and `edge` names the edge she hangs from. Both are keyboard-independent —
-  // the ledge is a measured ledge in keyboard-closed space, so an old record
-  // restores onto whatever the current input box is, exactly as it did before.
+  // Restore the stored position once on mount (synchronously from the module
+  // cache when remounting after a hidden route, avoiding a 1-frame flash at the
+  // default corner).
   const restored = useRef(false);
   useEffect(() => {
     if (restored.current) return;
     restored.current = true;
+    if (cachedPetPosition !== null) {
+      const stored = cachedPetPosition;
+      const liveBounds = boundsShared.value;
+      const resting = snapPetToPeekEdge(
+        stored.edge,
+        clampToBounds(stored, liveBounds),
+        liveBounds,
+        bottomPeekXShared.value,
+      );
+      chosen.value = { x: stored.x, y: stored.y };
+      const shift = peekShift(stored.edge, PET_SIZE, EDGE_MARGIN);
+      shiftX.value = shift.x;
+      shiftY.value = shift.y;
+      peekWeight.value = stored.edge === null ? 0 : 1;
+      bottomWeight.value = stored.edge === "bottom" ? 1 : 0;
+      x.value = resting.x;
+      y.value = resting.y;
+      peekEdgeShared.value = stored.edge;
+      setPeekEdge(stored.edge);
+      return;
+    }
     let cancelled = false;
     void AsyncStorage.getItem(STORAGE_KEY)
       .then((raw) => {
@@ -1166,6 +1323,7 @@ export function PetOverlay() {
         // before the edge feature existed) is covered by its own tests.
         const stored = parseStoredPosition(raw);
         if (stored === null) return undefined;
+        cachedPetPosition = stored;
         // Read the live bounds, not this mount-time closure: the composer usually
         // reports its ledge before storage answers, and a bottom peek restored
         // against the pre-ledge bounds (or outside the input box's columns) would
@@ -1204,6 +1362,7 @@ export function PetOverlay() {
   useEffect(() => {
     if (!placed.current) {
       placed.current = true;
+      if (chosen.value !== null) return;
       x.value = Math.min(Math.max(minX, x.value || maxX), maxX);
       y.value = Math.min(Math.max(minY, y.value || Math.min(height * 0.62, maxY)), maxY);
       chosen.value ??= { x: x.value, y: y.value };
@@ -1317,8 +1476,9 @@ export function PetOverlay() {
     patPoseRef.current = { pose, until: now + PAT_HOLD_MS };
     idleRandomRef.current = null;
     playHop();
-    // Apply immediately instead of waiting for the next tick.
+    // Apply immediately instead of waiting for the next timer, and arm the pat expiry.
     setPetPose((current) => (current === pose ? current : pose));
+    schedulePoseEvaluationRef.current?.();
   }, [playHop]);
 
   // ---- tap bursts, photo, command center, command menu ---------------------
@@ -1416,6 +1576,8 @@ export function PetOverlay() {
     // The drop may have moved the pet while the keyboard is open, so the top clamp
     // is recomputed for the new resting spot.
     refreshKeyboardClamp();
+    // Arm the pick-up hold expiry deadline now that the drag has ended.
+    schedulePoseEvaluationRef.current?.();
   }, [refreshKeyboardClamp]);
 
   const pan = useMemo(
@@ -1681,8 +1843,6 @@ export function PetOverlay() {
     peekEdge === null
       ? (POSE_ASSETS[petPose] ?? POSE_ASSETS["idle-cute"])
       : POSE_ASSETS[PEEK_POSES[peekEdge]];
-
-  if (HIDDEN_ROUTES.has(pathname)) return null;
 
   return (
     // `box-none` keeps the rest of the screen interactive: only the pet cell
