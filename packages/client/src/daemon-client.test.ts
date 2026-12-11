@@ -3080,38 +3080,6 @@ test("keeps default connect timeout shorter than session RPC waiters", async () 
   }
 });
 
-test("background cancels an outstanding heartbeat and foreground restores verification and cadence", async () => {
-  useHeartbeatClock();
-  const daemon = new FakeDaemon();
-  daemon.daemonGoesSilent();
-  const client = new DaemonClient({
-    url: "ws://test",
-    clientId: "suspended-heartbeat",
-    logger: noopLogger,
-    transportFactory: () => daemon.transport,
-  });
-  clients.push(client);
-  const connection = client.connect();
-  daemon.openConnection();
-  await connection;
-
-  await vi.advanceTimersByTimeAsync(10_000);
-  expect(daemon.pingTimestamps()).toEqual(["10s"]);
-  client.setLivenessSuspended(true);
-  await vi.advanceTimersByTimeAsync(30_000);
-  expect(daemon.pingTimestamps()).toEqual(["10s"]);
-  expect(daemon.closesFromClient()).toEqual([]);
-
-  daemon.daemonAnswersPingsAfter("0.1s");
-  client.setLivenessSuspended(false);
-  client.ensureConnected({ verify: true });
-  expect(daemon.pingTimestamps()).toEqual(["10s", "40s"]);
-  await vi.advanceTimersByTimeAsync(10_099);
-  expect(daemon.pingTimestamps()).toEqual(["10s", "40s"]);
-  await vi.advanceTimersByTimeAsync(1);
-  expect(daemon.pingTimestamps()).toEqual(["10s", "40s", "50.1s"]);
-});
-
 test("foreground tears down a silently dead socket after two fresh five-second windows and reconnects at once", async () => {
   useHeartbeatClock();
   const first = new FakeDaemon();

@@ -155,8 +155,6 @@ class FakeDaemonClient {
     }
   }
 
-  setLivenessSuspended = vi.fn<(suspended: boolean) => void>();
-
   get isConnected(): boolean {
     return this.state.status === "connected";
   }
@@ -2809,91 +2807,6 @@ describe("HostRuntimeController", () => {
     expect(controller.getSnapshot().client).toBe(activeClientBeforeProbes);
     expect(controller.getSnapshot().clientGeneration).toBe(generationBeforeProbes);
     expect(createdClients).toHaveLength(0);
-  });
-
-  it("runs probes at their deadlines, sleeps while hidden, and verifies immediately on resume", async () => {
-    useHostRuntimeClock();
-    const host = makeHost({ preferredConnectionId: "direct:lan:6767" });
-    const active = makeConnectedProbeClient(10);
-    const connectToDaemon = vi.fn(async () => ({
-      client: makeConnectedProbeClient(20) as unknown as DaemonClient,
-      serverId: host.serverId,
-      hostname: null,
-    }));
-    const controller = new HostRuntimeController({
-      host,
-      deps: {
-        createClient: () => new FakeDaemonClient() as unknown as DaemonClient,
-        connectToDaemon,
-        getClientId: async () => "cid_runtime_stable",
-      },
-    });
-    await controller.start({
-      initialConnection: {
-        connectionId: "direct:lan:6767",
-        existingClient: active as unknown as DaemonClient,
-      },
-    });
-    connectToDaemon.mockClear();
-    const readRtt = vi.spyOn(active, "getLastLivenessRttMs");
-
-    await vi.advanceTimersByTimeAsync(9_999);
-    expect(readRtt).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(readRtt).toHaveBeenCalled();
-    readRtt.mockClear();
-
-    controller.setAppVisible(false);
-    await vi.advanceTimersByTimeAsync(120_000);
-    expect(readRtt).not.toHaveBeenCalled();
-    expect(connectToDaemon).not.toHaveBeenCalled();
-    expect(active.setLivenessSuspended).toHaveBeenLastCalledWith(true);
-
-    controller.setAppVisible(true);
-    expect(active.setLivenessSuspended).toHaveBeenLastCalledWith(false);
-    expect(active.connectionVerifications).toBe(1);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(connectToDaemon).toHaveBeenCalledOnce();
-    await controller.stop();
-  });
-
-  it("gives a dropped active socket time to recover before probing a fallback", async () => {
-    useHostRuntimeClock();
-    const host = makeHost({ preferredConnectionId: "direct:lan:6767" });
-    const active = makeConnectedProbeClient(10);
-    const connectToDaemon = vi.fn(async () => ({
-      client: makeConnectedProbeClient(20) as unknown as DaemonClient,
-      serverId: host.serverId,
-      hostname: null,
-    }));
-    const controller = new HostRuntimeController({
-      host,
-      deps: {
-        createClient: () => new FakeDaemonClient() as unknown as DaemonClient,
-        connectToDaemon,
-        getClientId: async () => "cid_runtime_stable",
-      },
-    });
-    await controller.start({
-      initialConnection: {
-        connectionId: "direct:lan:6767",
-        existingClient: active as unknown as DaemonClient,
-      },
-    });
-    connectToDaemon.mockClear();
-
-    active.setConnectionState({
-      status: "disconnected",
-      nextRetryAt: new Date(1_500).toISOString(),
-    });
-    active.setConnectionState({ status: "connecting", attempt: 1 });
-    await vi.advanceTimersByTimeAsync(9_999);
-    expect(connectToDaemon).not.toHaveBeenCalled();
-    expect(controller.getSnapshot().activeConnectionId).toBe("direct:lan:6767");
-    await vi.advanceTimersByTimeAsync(1);
-    expect(connectToDaemon).toHaveBeenCalledOnce();
-    expect(controller.getSnapshot().activeConnectionId).toBe("relay:relay.paseo.sh:443");
-    await controller.stop();
   });
 });
 

@@ -56,7 +56,6 @@ import type {
 } from "./strategy";
 import { createStreamStrategy, isNearBottomForStreamRenderStrategy } from "./strategy";
 import {
-  HISTORY_START_THRESHOLD_PX,
   isHistoryStartLoadingOperation,
   type HistoryStartPaginationInput,
 } from "./history-start-pagination";
@@ -552,7 +551,6 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
   const handleScroll = useStableEvent((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
     const previousOffsetY = scrollOffsetYRef.current;
-    const previousMetrics = streamViewportMetricsRef.current;
     scrollOffsetYRef.current = contentOffset.y;
     scrollKeyboardDismiss.onScroll(event);
 
@@ -566,47 +564,34 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
       contentMeasuredForKey: "native-virtualized",
     };
 
+    const nearBottom = isScrollEventNearBottom(event);
     publishNearBottom();
 
-    const canBeEndCorrection = !isUserScrollActiveRef.current && pinsEnd && isFollowingEnd;
-    // The native pin's scroll event can arrive ahead of the size callback.
-    if (canBeEndCorrection && previousMetrics.contentHeight !== contentSize.height) {
-      programmaticScrollEventBudgetRef.current = Math.max(
-        1,
-        programmaticScrollEventBudgetRef.current,
-      );
-    }
-    const isEndCorrection =
-      canBeEndCorrection &&
-      programmaticScrollEventBudgetRef.current > 0 &&
-      distanceFromEnd(streamViewportMetricsRef.current) <= 8;
-    if (isEndCorrection) {
-      programmaticScrollEventBudgetRef.current -= 1;
-      // A short transcript can be at both ends, and a page in flight still needs
-      // to observe real geometry. Keep pagination active in either case.
-      if (
-        nativeHistoryStartGeometry({ ...streamViewportMetricsRef.current, topOverlayInset })
-          .distanceFromHistoryStart <= HISTORY_START_THRESHOLD_PX ||
-        isHistoryStartLoadingOperation(historyStartPagination.state)
-      ) {
-        evaluateHistoryStart();
-      }
-      return;
-    }
-
-    programmaticScrollEventBudgetRef.current = 0;
     evaluateHistoryStart();
-    bottomAnchorController.handleScrollNearBottomChange({
-      nextIsNearBottom: isScrollEventNearBottom(event),
-      scrollDelta: contentOffset.y - previousOffsetY,
-    });
+
+    if (
+      !isUserScrollActiveRef.current &&
+      programmaticScrollEventBudgetRef.current > 0 &&
+      distanceFromEnd({
+        offsetY: contentOffset.y,
+        contentHeight: contentSize.height,
+        viewportHeight: layoutMeasurement.height,
+      }) <= 8
+    ) {
+      programmaticScrollEventBudgetRef.current -= 1;
+    } else {
+      programmaticScrollEventBudgetRef.current = 0;
+      bottomAnchorController.handleScrollNearBottomChange({
+        nextIsNearBottom: nearBottom,
+        scrollDelta: contentOffset.y - previousOffsetY,
+      });
+    }
   });
 
   const handleScrollBeginDrag = useStableEvent((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     finishInitialFill();
     clearPendingUserScrollEnd();
     isUserScrollActiveRef.current = true;
-    programmaticScrollEventBudgetRef.current = 0;
     scrollKeyboardDismiss.onScrollBeginDrag(event);
     // The gesture takes the viewport from a disclosure hold. Size changes from a streaming row can
     // keep the hold's quiet frames from ever passing, and a held row that scrolls away would leave
@@ -686,17 +671,6 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
 
   const handleContentSizeChange = useStableEvent((_width: number, height: number) => {
     const nextContentHeight = Math.max(0, height);
-    if (
-      pinsEnd &&
-      isFollowingEnd &&
-      !isUserScrollActiveRef.current &&
-      nextContentHeight !== streamViewportMetricsRef.current.contentHeight
-    ) {
-      programmaticScrollEventBudgetRef.current = Math.max(
-        1,
-        programmaticScrollEventBudgetRef.current,
-      );
-    }
     streamViewportMetricsRef.current = {
       ...streamViewportMetricsRef.current,
       containerKey: "native-virtualized",
@@ -776,11 +750,7 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
   const historyStartContent = useMemo(() => {
     const isLoadingOperation = isHistoryStartLoadingOperation(historyStartPaginationState);
     return (
-      <View
-        style={historyStartSlotStyle}
-        testID="older-history-slot"
-        nativeID="paseo-history-start"
-      >
+      <View style={historyStartSlotStyle} testID="older-history-slot">
         {isLoadingOperation && (
           <View testID="load-older-history-spinner">
             <ThemedLoadingSpinner size="small" uniProps={foregroundMutedColorMapping} />

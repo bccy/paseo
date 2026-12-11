@@ -1804,8 +1804,6 @@ export class DaemonClientCore {
   private runtimeMetricsInterval: ReturnType<typeof setInterval> | null = null;
   private runtimeMetrics: DaemonClientRuntimeMetrics | null = null;
   private pingProbe: PingProbe | null = null;
-  private livenessSuspended = false;
-  private livenessGeneration = 0;
   private readonly pongWaiters = new Set<PongWaiter>();
   private livenessHeartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   private lastLivenessRttMs: number | null = null;
@@ -2405,23 +2403,6 @@ export class DaemonClientCore {
 
   getLastLivenessRttMs(): number | null {
     return this.lastLivenessRttMs;
-  }
-
-  setLivenessSuspended(suspended: boolean): void {
-    if (this.livenessSuspended === suspended) return;
-    this.livenessSuspended = suspended;
-    this.livenessGeneration += 1;
-    if (!suspended) {
-      this.scheduleNextLivenessHeartbeat();
-      return;
-    }
-
-    this.stopLivenessHeartbeat();
-    this.consecutiveLivenessFailures = 0;
-    if (this.pingProbe && this.pingProbe.role !== "latency") {
-      // Explicit latency waiters keep their own deadlines and can take the next pong.
-      this.rejectPingProbe(new Error("Liveness check suspended"));
-    }
   }
 
   // ============================================================================
@@ -3114,7 +3095,6 @@ export class DaemonClientCore {
 
   private scheduleNextLivenessHeartbeat(): void {
     if (
-      this.livenessSuspended ||
       this.config.livenessHeartbeat === false ||
       this.connectionState.status !== "connected" ||
       this.livenessHeartbeatTimer
@@ -3136,7 +3116,6 @@ export class DaemonClientCore {
    * probe they joined does not fail them.
    */
   private verifyConnectionOnForeground(): void {
-    if (this.livenessSuspended) return;
     // A cycle already running keeps its deadline and its window count.
     if (this.pingProbe?.role === "foreground") return;
     if (this.pingProbe?.role === "heartbeat") {
@@ -3152,8 +3131,7 @@ export class DaemonClientCore {
   private tickLivenessHeartbeat(check: "heartbeat" | "foreground" = "heartbeat"): void {
     this.stopLivenessHeartbeat();
     const transport = this.transport;
-    if (this.livenessSuspended || this.connectionState.status !== "connected" || !transport) return;
-    const generation = this.livenessGeneration;
+    if (this.connectionState.status !== "connected" || !transport) return;
     const probe = this.ensurePingProbe({
       timeoutMs:
         check === "foreground" ? FOREGROUND_LIVENESS_TIMEOUT_MS : LIVENESS_HEARTBEAT_TIMEOUT_MS,
@@ -3162,19 +3140,14 @@ export class DaemonClientCore {
     void probe.promise
       .then(
         (rttMs) => {
-          if (this.livenessGeneration === generation) this.lastLivenessRttMs = rttMs;
+          this.lastLivenessRttMs = rttMs;
           return true;
         },
         () => probe.receivedActivity,
       )
       .then((alive) => {
         // A replaced transport, or a probe that superseded this one, owns the next step.
-        if (
-          this.livenessGeneration !== generation ||
-          this.transport !== transport ||
-          this.pingProbe
-        )
-          return;
+        if (this.transport !== transport || this.pingProbe) return;
         if (!alive && check === "foreground") {
           // Zero inbound frames in a foreground window: check again now. The second silent
           // window reaches the threshold inside recordLivenessFailure.
