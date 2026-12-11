@@ -128,6 +128,9 @@ CGFloat layoutOriginYInAncestor(UIView *view, UIView *ancestor)
   CFTimeInterval _glideLastTimestamp;
   CGFloat _glideOffsetY;
   CGFloat _glideVelocityY;
+  CGFloat _foldedGlideOffset;
+  CGSize _glideViewportSize;
+  BOOL _shouldSnapFoldedEndOnRelease;
   BOOL _allowGlideDuringDrag;
 }
 
@@ -164,6 +167,8 @@ CGFloat layoutOriginYInAncestor(UIView *view, UIView *ancestor)
 
 - (void)dealloc
 {
+  _foldedGlideOffset = 0.0;
+  _shouldSnapFoldedEndOnRelease = NO;
   [self resetGlideImmediate];
 }
 
@@ -171,12 +176,16 @@ CGFloat layoutOriginYInAncestor(UIView *view, UIView *ancestor)
 {
   [super didMoveToWindow];
   if (self.window == nil) {
+    _foldedGlideOffset = 0.0;
+    _shouldSnapFoldedEndOnRelease = NO;
     [self resetGlideImmediate];
   }
 }
 
 - (void)prepareForRecycle
 {
+  _foldedGlideOffset = 0.0;
+  _shouldSnapFoldedEndOnRelease = NO;
   [self resetGlideImmediate];
   [super prepareForRecycle];
 }
@@ -187,6 +196,8 @@ CGFloat layoutOriginYInAncestor(UIView *view, UIView *ancestor)
   // glide offset into `contentOffset`, so JS sees user-scroll ownership before the offset write.
   [super scrollViewWillBeginDragging:scrollView];
 
+  _foldedGlideOffset = 0.0;
+  _shouldSnapFoldedEndOnRelease = NO;
   if (_glideOffsetY > 0.01) {
     CGFloat minY = -scrollView.adjustedContentInset.top;
     CGFloat maxY = [self maxOffsetY];
@@ -196,6 +207,7 @@ CGFloat layoutOriginYInAncestor(UIView *view, UIView *ancestor)
     CGFloat residual = MAX(0.0, _glideOffsetY - folded);
 
     if (folded > 0.01) {
+      _foldedGlideOffset = folded;
       scrollView.contentOffset = CGPointMake(scrollView.contentOffset.x, targetY);
     }
 
@@ -206,10 +218,47 @@ CGFloat layoutOriginYInAncestor(UIView *view, UIView *ancestor)
       // spring finish decaying smoothly to 0 instead of snapping on finger down.
       _glideOffsetY = residual;
       _allowGlideDuringDrag = YES;
+      _glideViewportSize = scrollView.bounds.size;
       [self applyGlideTransformToContentView:[self paseoScrollContentView]];
       [self ensureGlideDisplayLink];
     }
   }
+}
+
+- (void)scrollViewWillEndDragging:(UIScrollView *)scrollView
+                     withVelocity:(CGPoint)velocity
+              targetContentOffset:(inout CGPoint *)targetContentOffset
+{
+  _shouldSnapFoldedEndOnRelease = NO;
+  if (_foldedGlideOffset > 0.01) {
+    CGFloat maxY = [self maxOffsetY];
+    CGFloat foldFloor = maxY - _foldedGlideOffset - 2.0;
+    // Folding residual glide into `contentOffset` at drag start leaves the offset `folded` points
+    // short of `maxY`. If the user merely touched or nudged the list without scrolling upward past
+    // that folded range, snap the release target back to `maxY` so JS does not falsely detach
+    // bottom-follow or leave the latest lines clipped.
+    if (velocity.y >= -0.05 && targetContentOffset->y >= foldFloor && targetContentOffset->y < maxY) {
+      targetContentOffset->y = maxY;
+      _shouldSnapFoldedEndOnRelease = YES;
+    }
+  }
+  [super scrollViewWillEndDragging:scrollView
+                      withVelocity:velocity
+               targetContentOffset:targetContentOffset];
+}
+
+- (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate
+{
+  BOOL shouldSnap = _shouldSnapFoldedEndOnRelease;
+  _foldedGlideOffset = 0.0;
+  _shouldSnapFoldedEndOnRelease = NO;
+  if (!decelerate && shouldSnap) {
+    CGFloat maxY = [self maxOffsetY];
+    if (scrollView.contentOffset.y < maxY - 0.5) {
+      scrollView.contentOffset = CGPointMake(scrollView.contentOffset.x, maxY);
+    }
+  }
+  [super scrollViewDidEndDragging:scrollView willDecelerate:decelerate];
 }
 
 - (void)mountingTransactionWillMount:(const MountingTransaction &)transaction
@@ -276,13 +325,14 @@ CGFloat layoutOriginYInAncestor(UIView *view, UIView *ancestor)
   if (![self isEndPin:_anchorBeforeMount]) {
     return NO;
   }
-  if (scrollView.isDragging || scrollView.isDecelerating) {
+  if (scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating) {
     return NO;
   }
   if (self.window == nil || self.hidden || self.alpha < 0.01) {
     return NO;
   }
-  if (UIAccessibilityIsReduceMotionEnabled() || NSProcessInfo.processInfo.isLowPowerModeEnabled) {
+  if (UIAccessibilityIsReduceMotionEnabled() || UIAccessibilityIsVoiceOverRunning() ||
+      NSProcessInfo.processInfo.isLowPowerModeEnabled) {
     return NO;
   }
   if (!CGSizeEqualToSize(_boundsSizeBeforeMount, scrollView.bounds.size)) {
@@ -343,50 +393,68 @@ CGFloat layoutOriginYInAncestor(UIView *view, UIView *ancestor)
   }
 
   _allowGlideDuringDrag = NO;
+  _glideViewportSize = scrollView.bounds.size;
   CGFloat maxOffset = viewportHeight * kGlideMaxOffsetViewportRatio;
   _glideOffsetY = MIN(_glideOffsetY + upwardShift, maxOffset);
   [self applyGlideTransformToContentView:contentView];
   [self ensureGlideDisplayLink];
 }
 
-// Pick the first visible rendered row inside `paseoScrollContentView` (skipping `paseo-end-pin`
-// and empty spacer views like `AlignItemsAtEndSpacer` / idle `ListHeaderComponent`). Comparing
-// that row's pure layout Y minus `contentOffset.y` before and after mount handles short lists,
-// crossing the viewport height, and long scrollable lists uniformly, while yielding 0 when an
-// offscreen row above the viewport resizes.
+// Pick the first visible rendered message row inside `paseoScrollContentView` (skipping
+// `paseo-end-pin`, `ListHeaderComponent` tagged `paseo-history-start`, and empty spacer views like
+// `AlignItemsAtEndSpacer`). Comparing that row's pure layout Y minus `contentOffset.y` before and
+// after mount handles 1-row short lists, multi-row short lists, crossing viewport height, and long
+// scrollable lists uniformly, while yielding 0 when an offscreen row above the viewport resizes.
 - (UIView *)glideReferenceViewInContentView:(UIView *)contentView
 {
   if (contentView == nil) {
     return nil;
   }
   CGFloat offsetY = self.scrollView.contentOffset.y;
+  UIView *bestContainer = nil;
+  NSUInteger bestContainerVisibleChildren = 0;
   UIView *bestChild = nil;
   CGFloat bestChildOriginY = CGFLOAT_MAX;
 
   for (UIView *child in contentView.subviews) {
-    if (child.hidden || [self isEndPin:child] || child.frame.size.height <= 0.5) {
+    if (child.hidden || [self isEndPin:child] || [self isHistoryStartView:child] ||
+        child.frame.size.height <= 0.5) {
       continue;
     }
     if (child.subviews.count == 0) {
       continue;
     }
-    if (CGRectGetMaxY(child.frame) > offsetY && child.frame.origin.y < bestChildOriginY) {
+    if (CGRectGetMaxY(child.frame) <= offsetY) {
+      continue;
+    }
+    if (child.frame.origin.y < bestChildOriginY) {
       bestChildOriginY = child.frame.origin.y;
       bestChild = child;
     }
-  }
-  if (bestChild == nil) {
-    return nil;
+    if (child.subviews.count >= 2) {
+      NSUInteger visibleCount = 0;
+      for (UIView *sub in child.subviews) {
+        if (!sub.hidden && sub.frame.size.height > 0.5) {
+          visibleCount += 1;
+        }
+      }
+      if (visibleCount >= 2 && visibleCount > bestContainerVisibleChildren) {
+        bestContainerVisibleChildren = visibleCount;
+        bestContainer = child;
+      }
+    }
   }
 
-  // If `bestChild` is an unflattened list-items wrapper spanning multiple rows, descend one level
-  // to pick its first visible row so offscreen growth above the viewport yields upwardShift == 0.
-  if (bestChild.subviews.count >= 2 &&
-      bestChild.frame.size.height > self.scrollView.bounds.size.height * 0.5) {
+  // Prefer the items layer container (`ContainersLayer`) regardless of whether the list is shorter
+  // or taller than the viewport, then descend one level to its first visible row so short lists
+  // track actual message rows (not the top header) and long lists ignore offscreen growth above
+  // the viewport.
+  UIView *containerToDescend = bestContainer;
+  if (containerToDescend != nil) {
     UIView *bestRow = nil;
     CGFloat bestRowOriginY = CGFLOAT_MAX;
-    CGFloat containerOriginY = bestChild.frame.origin.y;
-    for (UIView *row in bestChild.subviews) {
+    CGFloat containerOriginY = containerToDescend.frame.origin.y;
+    for (UIView *row in containerToDescend.subviews) {
       if (row.hidden || row.frame.size.height <= 0.5) {
         continue;
       }
@@ -442,8 +510,11 @@ CGFloat layoutOriginYInAncestor(UIView *view, UIView *ancestor)
 {
   UIScrollView *scrollView = self.scrollView;
   BOOL blockedByGesture = !_allowGlideDuringDrag && (scrollView.isDragging || scrollView.isDecelerating);
-  if (self.window == nil || self.hidden || blockedByGesture ||
-      UIAccessibilityIsReduceMotionEnabled() || NSProcessInfo.processInfo.isLowPowerModeEnabled) {
+  BOOL viewportChanged = !CGSizeEqualToSize(_glideViewportSize, CGSizeZero) &&
+      !CGSizeEqualToSize(_glideViewportSize, scrollView.bounds.size);
+  if (self.window == nil || self.hidden || blockedByGesture || viewportChanged ||
+      UIAccessibilityIsReduceMotionEnabled() || UIAccessibilityIsVoiceOverRunning() ||
+      NSProcessInfo.processInfo.isLowPowerModeEnabled) {
     [self resetGlideImmediate];
     return;
   }
@@ -490,6 +561,7 @@ CGFloat layoutOriginYInAncestor(UIView *view, UIView *ancestor)
   _glideLastTimestamp = 0.0;
   _glideOffsetY = 0.0;
   _glideVelocityY = 0.0;
+  _glideViewportSize = CGSizeZero;
   _allowGlideDuringDrag = NO;
   UIView *targetView = _glideContentView != nil ? _glideContentView : [self paseoScrollContentView];
   if (targetView != nil) {
@@ -537,6 +609,21 @@ CGFloat layoutOriginYInAncestor(UIView *view, UIView *ancestor)
 {
   return [view isKindOfClass:[RCTViewComponentView class]] &&
       [((RCTViewComponentView *)view).nativeId isEqualToString:@"paseo-end-pin"];
+}
+
+- (BOOL)isHistoryStartView:(UIView *)view
+{
+  if ([view isKindOfClass:[RCTViewComponentView class]] &&
+      [((RCTViewComponentView *)view).nativeId isEqualToString:@"paseo-history-start"]) {
+    return YES;
+  }
+  for (UIView *sub in view.subviews) {
+    if ([sub isKindOfClass:[RCTViewComponentView class]] &&
+        [((RCTViewComponentView *)sub).nativeId isEqualToString:@"paseo-history-start"]) {
+      return YES;
+    }
+  }
+  return NO;
 }
 
 // Not `contentView`: that name would override RCTViewComponentView's getter, which

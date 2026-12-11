@@ -776,7 +776,11 @@ function NativeStreamViewport(props: StreamRenderInput & { strategy: StreamStrat
   const historyStartContent = useMemo(() => {
     const isLoadingOperation = isHistoryStartLoadingOperation(historyStartPaginationState);
     return (
-      <View style={historyStartSlotStyle} testID="older-history-slot">
+      <View
+        style={historyStartSlotStyle}
+        testID="older-history-slot"
+        nativeID="paseo-history-start"
+      >
         {isLoadingOperation && (
           <View testID="load-older-history-spinner">
             <ThemedLoadingSpinner size="small" uniProps={foregroundMutedColorMapping} />
