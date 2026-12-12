@@ -706,6 +706,25 @@ function MessageInputOverlay({
   return null;
 }
 
+function resolveIosSoftKeyboardSubmitProps(
+  isFullscreen: boolean,
+  fallbackSubmitBehavior: EditingTextInputProps["submitBehavior"],
+  onSubmitEditing: EditingTextInputProps["onSubmitEditing"],
+): Pick<EditingTextInputProps, "returnKeyType" | "submitBehavior" | "onSubmitEditing"> {
+  if (!isWeb && Platform.OS === "ios" && !isFullscreen) {
+    return {
+      returnKeyType: "send",
+      submitBehavior: "blurAndSubmit",
+      onSubmitEditing,
+    };
+  }
+  return {
+    returnKeyType: undefined,
+    submitBehavior: fallbackSubmitBehavior,
+    onSubmitEditing: undefined,
+  };
+}
+
 interface ComposerTextSurfaceProps {
   readOnly: boolean;
   value: string;
@@ -721,7 +740,9 @@ interface ComposerTextSurfaceProps {
   editable: boolean;
   scrollEnabled: boolean;
   autoFocus: boolean;
+  returnKeyType?: EditingTextInputProps["returnKeyType"];
   submitBehavior?: EditingTextInputProps["submitBehavior"];
+  onSubmitEditing?: EditingTextInputProps["onSubmitEditing"];
   onKeyPress: ((event: WebTextInputKeyPressEvent) => void) | undefined;
   onSelectionChange: (event: NativeSyntheticEvent<TextInputSelectionChangeEventData>) => void;
   onPasteImages: ((files: readonly NativePastedFile[]) => void) | undefined;
@@ -816,7 +837,9 @@ function ComposerTextSurface(props: ComposerTextSurfaceProps): React.ReactElemen
         onBlur={props.onBlur}
         style={textInputStyle}
         multiline
+        returnKeyType={props.returnKeyType}
         submitBehavior={props.submitBehavior}
+        onSubmitEditing={props.onSubmitEditing}
         scrollEnabled={props.scrollEnabled}
         editable={props.editable}
         onKeyPress={props.onKeyPress}
@@ -1996,6 +2019,31 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
       isEnabled: isInputFocused && !isSendButtonDisabled,
       onSubmit: handleDefaultSendAction,
     });
+    const handleIosSoftKeyboardSubmit = useCallback(() => {
+      if (disabled || isSubmitDisabled || isSubmitLoading || isSendButtonDisabled) return;
+      const liveText = textInputRef.current?.getText() ?? valueRef.current;
+      const hasSendable = hasSendableComposerContent({
+        hasText: Boolean(liveText.trim()),
+        attachments,
+        hasExternalContent,
+      });
+      if (!hasSendable && !allowEmptySubmit) return;
+      handleDefaultSendAction();
+    }, [
+      allowEmptySubmit,
+      attachments,
+      disabled,
+      handleDefaultSendAction,
+      hasExternalContent,
+      isSendButtonDisabled,
+      isSubmitDisabled,
+      isSubmitLoading,
+    ]);
+    const iosSoftKeyboardSubmitProps = resolveIosSoftKeyboardSubmitProps(
+      isFullscreen,
+      composerSubmitBehavior,
+      handleIosSoftKeyboardSubmit,
+    );
     const submitAccessibilityLabel = resolveSubmitAccessibilityLabel({
       submitButtonAccessibilityLabel,
       canPressLoadingButton,
@@ -2245,7 +2293,9 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
             editable={!isDictating && !isRealtimeVoiceForCurrentAgent && !disabled}
             scrollEnabled={isComposerScrollEnabled}
             autoFocus={false}
-            submitBehavior={composerSubmitBehavior}
+            returnKeyType={iosSoftKeyboardSubmitProps.returnKeyType}
+            submitBehavior={iosSoftKeyboardSubmitProps.submitBehavior}
+            onSubmitEditing={iosSoftKeyboardSubmitProps.onSubmitEditing}
             onKeyPress={shouldHandleKeyPress ? handleDesktopKeyPress : undefined}
             onSelectionChange={handleSelectionChange}
             onPasteImages={onPasteImages}
@@ -2282,7 +2332,9 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         isRealtimeVoiceForCurrentAgent,
         disabled,
         isComposerScrollEnabled,
-        composerSubmitBehavior,
+        iosSoftKeyboardSubmitProps.returnKeyType,
+        iosSoftKeyboardSubmitProps.submitBehavior,
+        iosSoftKeyboardSubmitProps.onSubmitEditing,
         shouldHandleKeyPress,
         handleDesktopKeyPress,
         handleSelectionChange,
