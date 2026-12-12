@@ -355,4 +355,50 @@ describe("collapseTurns", () => {
       isLive: true,
     });
   });
+
+  it("mounts the live turn summary when plugin-rendered tool calls or thoughts follow an intermediate reply", () => {
+    const pluginTool: StreamItem = {
+      kind: "plugin",
+      id: "dsh/tool1/0",
+      source: shell("tool1"),
+      timestamp: at,
+      pluginId: "dsh",
+      pluginItemId: "tool1/0",
+      itemKind: "dsh-tool",
+      version: 1,
+      data: {},
+    };
+    const pluginThought: StreamItem = {
+      kind: "plugin",
+      id: "dsh/thought1/0",
+      source: thought("thought1"),
+      timestamp: at,
+      pluginId: "dsh",
+      pluginItemId: "thought1/0",
+      itemKind: "dsh-thinking",
+      version: 1,
+      data: {},
+    };
+
+    const withPluginTool = collapse([user("u1"), reply("progress"), pluginTool], {
+      isLatestTurnOpen: true,
+    });
+    expect(ids(withPluginTool.tail)).toEqual(["u1", "turn-summary:u1", "progress", "dsh/tool1/0"]);
+    expect(withPluginTool.summaryRowsByHostId.get("u1")).toMatchObject({
+      expanded: true,
+      isLive: true,
+      tools: expect.objectContaining({ commandCount: 1 }),
+    });
+    expect(withPluginTool.liveTurn).toEqual({ hostId: "u1", callIds: ["dsh/tool1/0"] });
+
+    const supersededByPluginThought = collapse([user("u1"), reply("progress")], {
+      head: [pluginThought],
+      isLatestTurnOpen: true,
+    });
+    expect(ids(supersededByPluginThought.tail)).toEqual(["u1", "turn-summary:u1", "progress"]);
+    expect(supersededByPluginThought.summaryRowsByHostId.get("u1")).toMatchObject({
+      expanded: true,
+      isLive: true,
+    });
+  });
 });

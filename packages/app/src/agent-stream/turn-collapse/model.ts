@@ -139,6 +139,12 @@ function findLastReplyIndex(tail: StreamItem[], start: number, end: number): num
   return -1;
 }
 
+function isTurnWorkItem(item: StreamItem): boolean {
+  const source = item.kind === "plugin" ? item.source : item;
+  if (!source) return false;
+  return (source.kind === "tool_call" && !isTurnTrigger(source)) || source.kind === "thought";
+}
+
 export function doesHeadSupersedeReply(
   replyMessageId: string,
   head: readonly StreamItem[],
@@ -147,9 +153,7 @@ export function doesHeadSupersedeReply(
     if (getAssistantReply(headItem)) {
       return getStreamItemMessageId(headItem) !== replyMessageId;
     }
-    return (
-      (headItem.kind === "tool_call" && !isTurnTrigger(headItem)) || headItem.kind === "thought"
-    );
+    return isTurnWorkItem(headItem);
   });
 }
 
@@ -177,7 +181,7 @@ function findOpenTurnSplitIndex(
       }
       return doesHeadSupersedeReply(messageId, head) ? end : replyStart;
     }
-    if ((item.kind === "tool_call" && !isTurnTrigger(item)) || item.kind === "thought") {
+    if (isTurnWorkItem(item)) {
       return end;
     }
   }
@@ -196,7 +200,7 @@ function indexTurnFoldedItems(input: {
   const liveCallIds: string[] = [];
   for (const item of input.revealed) {
     if (staysVisibleWhenCollapsed(item)) continue;
-    if (input.isLive && (item.kind === "tool_call" || item.kind === "thought")) {
+    if (input.isLive && isTurnWorkItem(item)) {
       liveCallIds.push(item.id);
     }
     input.hostIdByFoldedMessageId.set(getStreamItemMessageId(item), input.hostId);

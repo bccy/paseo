@@ -816,17 +816,8 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
       }
       return revealLoadedHistory(messageId);
     });
-    // Read through a stable event so a collapse rerun does not change the renderer identity;
-    // nested rows are revised through `historyRowRevision`.
-    const getTurnIndent = useStableEvent((layoutItem: StreamLayoutItem): TurnIndent => {
-      const { nestedItemIds } = presentation.turns;
-      const { item } = layoutItem;
-      if (nestedItemIds.has(item.id)) {
-        const below = layoutItem.belowItem;
-        return below && nestedItemIds.has(below.id) ? "nested" : "lastNested";
-      }
-      return item.kind === "turn_summary" && item.expanded ? "openedHost" : "none";
-    });
+    // Keep turn summary folding intact without drawing the vertical IndentRail or left indent.
+    const getTurnIndent = useStableEvent((_layoutItem: StreamLayoutItem): TurnIndent => "none");
 
     const setToolCallGroupExpanded = toolCallExpansion.setGroupExpanded;
 
