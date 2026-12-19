@@ -84,7 +84,7 @@ function createAssistantItemId(
   return `${segmentId}:${suffix.toString(36)}`;
 }
 
-export type StreamItem =
+export type StreamItem = { turnMetrics?: AgentMetric[] } & (
   | UserMessageItem
   | AssistantMessageItem
   | ThoughtItem
@@ -94,7 +94,8 @@ export type StreamItem =
   | CompactionItem
   | ProviderSwitchItem
   | PluginTimelineStreamItem
-  | TurnSummaryItem;
+  | TurnSummaryItem
+);
 
 export interface ProviderSwitchItem {
   kind: "provider_switch";
@@ -566,6 +567,11 @@ function removeUserMessageAt(items: UserMessageItem[], index: number): UserMessa
   return [...items.slice(0, index), ...items.slice(index + 1)];
 }
 
+// Older starts can stay unmatched in history after an interrupted attempt.
+function newestLoadingCompactionIndex(items: StreamItem[]): number {
+  return items.findLastIndex((item) => item.kind === "compaction" && item.status === "loading");
+}
+
 function mergeRetainedLifecycleItem(tail: StreamItem[], retained: StreamItem): StreamItem[] | null {
   if (retained.kind === "plugin") {
     return replaceTimelineIdentityItem(tail, retained);
@@ -608,9 +614,7 @@ function mergeRetainedLifecycleItem(tail: StreamItem[], retained: StreamItem): S
     return next;
   }
   if (retained.kind === "compaction" && retained.status === "completed") {
-    const tailIndex = tail.findIndex(
-      (item) => item.kind === "compaction" && item.status === "loading",
-    );
+    const tailIndex = newestLoadingCompactionIndex(tail);
     const existing = tail[tailIndex];
     if (tailIndex < 0 || !existing || existing.kind !== "compaction") {
       return null;
@@ -890,9 +894,6 @@ export interface AssistantMessageItem {
   timelineCursor?: TimelinePosition;
   text: string;
   timestamp: Date;
-  /** Set when this message carries its turn's footer. */
-  turnMetrics?: AgentMetric[];
-  /** Display-only fields, assigned after source-item plugin transforms. */
 }
 
 export interface TimelinePosition {
@@ -967,8 +968,6 @@ export interface ToolCallItem {
   turnId?: string;
   timestamp: Date;
   payload: ToolCallPayload;
-  /** Set when this call carries its turn's footer. */
-  turnMetrics?: AgentMetric[];
 }
 
 export type AgentToolCallItem = ToolCallItem & {
@@ -1097,7 +1096,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function normalizeChunk(text: string): { chunk: string; hasContent: boolean } {
+export function normalizeChunk(text: string): { chunk: string; hasContent: boolean } {
   if (!text) {
     return { chunk: "", hasContent: false };
   }
@@ -1236,6 +1235,18 @@ function appendAssistantMessage(
   return [...state, item];
 }
 
+function continuesThoughtChunk(
+  last: StreamItem | undefined,
+  turnId: string | undefined,
+  cursor: TimelinePosition | undefined,
+): last is ThoughtItem {
+  if (last?.kind !== "thought" || last.turnId !== turnId) return false;
+  const previous = last.timelineCursor;
+  if (!previous || !cursor) return true;
+  // An invisible event (such as an empty todo) still splits daemon reasoning rows.
+  return previous.epoch === cursor.epoch && previous.seq + 1 === cursor.anchorSeq;
+}
+
 function appendThought(
   state: StreamItem[],
   text: string,
@@ -1244,12 +1255,8 @@ function appendThought(
   turnId?: string,
 ): StreamItem[] {
   const { chunk, hasContent } = normalizeChunk(text);
-  if (!chunk) {
-    return state;
-  }
-
   const last = state[state.length - 1];
-  if (last && last.kind === "thought" && last.turnId === turnId) {
+  if (continuesThoughtChunk(last, turnId, timelineCursor)) {
     const updated: ThoughtItem = {
       ...last,
       ...advanceTimelinePosition(last.timelineCursor, timelineCursor),
@@ -1276,17 +1283,16 @@ function appendThought(
   return [...state, item];
 }
 
-function finalizeActiveThoughts(state: StreamItem[]): StreamItem[] {
-  let mutated = false;
-  const nextState = state.map((entry) => {
-    if (entry.kind === "thought" && entry.status !== "ready") {
-      mutated = true;
-      return markThoughtReady(entry);
-    }
-    return entry;
-  });
-
-  return mutated ? nextState : state;
+export function finalizeActiveThoughts(state: StreamItem[], active?: StreamItem): StreamItem[] {
+  let next = state;
+  for (let index = 0; index < state.length; index++) {
+    const entry = state[index];
+    if (entry === active || entry.kind !== "thought") continue;
+    if (entry.status === "ready") continue;
+    if (next === state) next = state.slice();
+    next[index] = markThoughtReady(entry);
+  }
+  return next;
 }
 
 export function streamTimelineItemIdentity(item: StreamItem): string | null {
@@ -1527,6 +1533,7 @@ function appendPluginTimelineItem(
   item: Extract<AgentTimelineItem, { type: "plugin" }>,
   timestamp: Date,
   timelineCursor?: TimelinePosition,
+  turnId?: string,
 ): StreamItem[] {
   const identity = timelineItemIdentity(item);
   if (identity === null) return state;
@@ -1548,6 +1555,9 @@ function appendPluginTimelineItem(
   const next = [...state];
   next[existingIndex] = {
     ...nextItem,
+    ...(existing.turnId === turnId && existing.turnMetrics
+      ? { turnMetrics: existing.turnMetrics }
+      : {}),
     id: existing.id,
     ...advanceTimelinePosition(existing.timelineCursor, timelineCursor),
   };
@@ -1741,7 +1751,7 @@ function reduceTimelineCompaction(
   timelineCursor?: TimelinePosition,
 ): StreamItem[] {
   if (item.status === "completed") {
-    const loadingIdx = state.findIndex((s) => s.kind === "compaction" && s.status === "loading");
+    const loadingIdx = newestLoadingCompactionIndex(state);
     const existing = loadingIdx >= 0 ? state[loadingIdx] : undefined;
     if (loadingIdx >= 0 && existing && existing.kind === "compaction") {
       const updated: CompactionItem = {
@@ -1929,7 +1939,7 @@ function reduceTimelineEvent(
     case "provider_switch":
       return reduceTimelineProviderSwitch(state, item, timestamp, timelineCursor);
     case "plugin":
-      return appendPluginTimelineItem(state, item, timestamp, timelineCursor);
+      return appendPluginTimelineItem(state, item, timestamp, timelineCursor, event.turnId);
     default:
       return state;
   }
@@ -2048,25 +2058,14 @@ function getEventItemKind(event: AgentStreamEventPayload): StreamItem["kind"] | 
     return null;
   }
   switch (event.item.type) {
-    case "user_message":
-      return "user_message";
-    case "assistant_message":
-      return "assistant_message";
     case "reasoning":
       return "thought";
-    case "tool_call":
-      return "tool_call";
     case "todo":
       return "todo_list";
     case "error":
-    case "notification":
       return "notification";
-    case "plugin":
-      return "plugin";
-    case "provider_switch":
-      return "provider_switch";
     default:
-      return null;
+      return event.item.type;
   }
 }
 
@@ -2099,7 +2098,8 @@ function getActiveAssistantHeadIndex(head: StreamItem[]): number {
   return -1;
 }
 
-function getTailAssistantResumeIndex(params: {
+function getTailResumeIndex(params: {
+  timelineCursor?: TimelinePosition;
   incomingKind: StreamItem["kind"] | null;
   event: AgentStreamEventPayload;
   nextHead: StreamItem[];
@@ -2107,7 +2107,15 @@ function getTailAssistantResumeIndex(params: {
   source: StreamUpdateSource;
 }): number {
   const { incomingKind, event, nextHead, tail, source } = params;
-  if (incomingKind !== "assistant_message" || nextHead.length !== 0) return -1;
+  if (nextHead.length !== 0) return -1;
+  if (incomingKind === "thought" && event.type === "timeline") {
+    const previous = tail.at(-1);
+    if (!previous?.timelineCursor || !params.timelineCursor) return -1;
+    return continuesThoughtChunk(previous, event.turnId, params.timelineCursor)
+      ? tail.length - 1
+      : -1;
+  }
+  if (incomingKind !== "assistant_message") return -1;
 
   const messageId = getIncomingAssistantMessageId(event);
   const last = tail.at(-1);
@@ -2154,9 +2162,11 @@ function shouldFlushHead(input: {
     return false;
   }
 
-  // Non-timeline events don't trigger flush (except completion events handled separately)
+  // A permission decision ends reasoning without writing a timeline row.
   if (incomingKind === null) {
-    return false;
+    const endsOnPermission =
+      event.type === "permission_requested" || event.type === "permission_resolved";
+    return endsOnPermission && head.at(-1)?.kind === "thought";
   }
 
   // If incoming is not streamable, flush current head
@@ -2186,6 +2196,9 @@ function shouldFlushHead(input: {
     return true;
   }
 
+  if (incomingKind === "thought" && event.type === "timeline") {
+    return lastStreamable.turnId !== event.turnId;
+  }
   if (incomingKind === "assistant_message" && lastStreamable.kind === "assistant_message") {
     const incomingMessageId = getIncomingAssistantMessageId(event);
     return incomingMessageId !== undefined && lastStreamable.messageId !== incomingMessageId;
@@ -2368,7 +2381,8 @@ export function applyStreamEvent(params: {
     flushHead();
   }
 
-  const resumeIndex = getTailAssistantResumeIndex({
+  const resumeIndex = getTailResumeIndex({
+    timelineCursor: params.timelineCursor,
     incomingKind,
     event,
     nextHead,
