@@ -67,6 +67,7 @@ export interface AgentInputDraft {
   textSource: ComposerTextSource;
   editText: (text: string) => void;
   replaceText: (text: string) => void;
+  restoreIfEmpty: (draft: DraftInput) => boolean;
   textReplacement: TextReplacement;
   attachments: UserComposerAttachment[];
   setAttachments: (updater: AttachmentUpdater) => void;
@@ -231,6 +232,18 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
       revision: textInsertRequest.revision,
     });
   }, [appliedTextInsertRevision, draftKey, replaceText, textInsertRequest]);
+
+  const restoreIfEmpty = useCallback(
+    (draft: DraftInput) => {
+      if (!useDraftStore.getState().restoreDraftInputIfEmpty({ draftKey, draft })) return false;
+      if (draft.text.length > 0) {
+        latestTextRef.current = draft.text;
+        publishTextReplacement("replace", draft.text);
+      }
+      return true;
+    },
+    [draftKey, publishTextReplacement],
+  );
 
   const setAttachments = useCallback(
     (updater: AttachmentUpdater) => {
@@ -458,6 +471,7 @@ export function useAgentInputDraft(input: UseAgentInputDraftInput): AgentInputDr
     textSource,
     editText,
     replaceText,
+    restoreIfEmpty,
     textReplacement,
     attachments,
     setAttachments,

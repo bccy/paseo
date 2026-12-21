@@ -1114,6 +1114,12 @@ function ComposerContentImpl({
   const [pendingNativeImagePastes, setPendingNativeImagePastes] = useState(0);
   const editingSession = useComposerEditingSession(inputMode, providedEditingSession);
   const isFullscreen = useComposerFullscreen(editingSession);
+  const trayOccupied =
+    selectedAttachments.length > 0 || isUploadingFile || pendingNativeImagePastes > 0;
+  useLayoutEffect(() => {
+    editingSession.setAttachmentTrayOccupied(trayOccupied);
+    return () => editingSession.setAttachmentTrayOccupied(false);
+  }, [editingSession, trayOccupied]);
   const [sendError, setSendError] = useState<string | null>(null);
   // The pet hangs its bottom peek on this composer's input box, so this composer
   // reports the ledge — but only while it is the one the user is actually in. A
