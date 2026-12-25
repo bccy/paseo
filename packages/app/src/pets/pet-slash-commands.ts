@@ -17,7 +17,7 @@ import { mergeSlashCommandSources } from "@/plugins/client-slash-commands/model"
 export type PetSlashCommandTab = "command" | "skill";
 export type PetSlashCommandIconKind = "paseo" | "provider";
 export type PetSlashCommandExecution = "immediate" | "confirm" | "insert";
-export type PetSlashCommandOrigin = "client" | "plugin" | "provider";
+export type PetSlashCommandOrigin = "client" | "provider";
 
 /** A command as the daemon reports it (`listCommands`). */
 export interface RemoteSlashCommand {
@@ -25,14 +25,6 @@ export interface RemoteSlashCommand {
   readonly description: string;
   readonly argumentHint?: string;
   readonly kind?: string;
-}
-
-/** A plugin-contributed client slash command shown in the pet command menu. */
-export interface PetPluginSlashCommandInput {
-  readonly pluginId: string;
-  readonly name: string;
-  readonly description: string;
-  readonly argumentHint?: string;
 }
 
 export interface PetSlashCommand {
@@ -45,7 +37,6 @@ export interface PetSlashCommand {
   readonly execution: PetSlashCommandExecution;
   readonly origin: PetSlashCommandOrigin;
   readonly clientKind?: ClientSlashCommandKind;
-  readonly pluginId?: string;
 }
 
 export interface PetSlashCommandSections {
@@ -55,23 +46,8 @@ export interface PetSlashCommandSections {
 
 export interface BuildPetSlashCommandSectionsInput {
   readonly remote?: readonly RemoteSlashCommand[];
-  readonly pluginCommands?: readonly PetPluginSlashCommandInput[];
   readonly isDraftContext?: boolean;
-  /** Current focused agent/draft provider id (e.g. `antigravity`, `codex`, `deepseek-harness-native`). */
-  readonly provider?: string;
 }
-
-/** Concise Chinese labels for known plugin-contributed slash commands. */
-const KNOWN_PLUGIN_COMMAND_LABELS: Readonly<Record<string, string>> = {
-  account: "切换 AGY 账号",
-  orchestrator: "切换编排器模型",
-  genui: "启用 GenUI 卡片",
-  "genui-demo": "插入 GenUI 演示卡片",
-  "genui-gallery": "打开 GenUI 组件画廊",
-};
-
-/** Plugin slash commands that only apply to Antigravity sessions. */
-const ANTIGRAVITY_ONLY_PLUGIN_COMMANDS = new Set<string>(["account", "orchestrator"]);
 
 /** Chinese labels for Paseo's built-in client-side slash commands. */
 const CLIENT_COMMAND_LABELS: Readonly<Record<ClientSlashCommandKind, string>> = {
@@ -268,33 +244,27 @@ function looksLikeSkillDescription(description: string): boolean {
   return (englishWords?.length ?? 0) >= SKILL_DESCRIPTION_MIN_ENGLISH_WORDS;
 }
 
-function isAntigravityProvider(provider: string | undefined): boolean {
-  const normalized = (provider ?? "").trim().toLowerCase();
-  if (!normalized) return false;
-  return (
-    normalized === "antigravity" ||
-    normalized.startsWith("antigravity/") ||
-    normalized.startsWith("antigravity-")
-  );
-}
-
-function isPluginCommandCompatibleWithProvider(
-  command: PetPluginSlashCommandInput,
-  provider: string | undefined,
-): boolean {
-  const normalizedProvider = (provider ?? "").trim();
-  if (!normalizedProvider) return true;
-  if (
-    ANTIGRAVITY_ONLY_PLUGIN_COMMANDS.has(command.name) ||
-    /\bantigravity\b/i.test(command.description)
-  ) {
-    return isAntigravityProvider(normalizedProvider);
-  }
-  return true;
-}
-
 function isUsageQuotaCommand(command: RemoteSlashCommand): boolean {
   return command.name === "usage" && /\b(token usage|account quota)\b/i.test(command.description);
+}
+
+/** Visual width of a menu label (ASCII = 1, CJK/full-width = 2) for clean short-to-long sorting. */
+function labelDisplayWidth(text: string): number {
+  let width = 0;
+  for (const char of text) {
+    width += (char.codePointAt(0) ?? 0) <= 0x7f ? 1 : 2;
+  }
+  return width;
+}
+
+function compareByLabelLength(a: PetSlashCommand, b: PetSlashCommand): number {
+  const widthDiff = labelDisplayWidth(a.label) - labelDisplayWidth(b.label);
+  if (widthDiff !== 0) return widthDiff;
+  const charDiff = a.label.length - b.label.length;
+  if (charDiff !== 0) return charDiff;
+  const localeDiff = a.label.localeCompare(b.label, "zh-CN");
+  if (localeDiff !== 0) return localeDiff;
+  return a.name.localeCompare(b.name);
 }
 
 function resolveRemoteTab(command: RemoteSlashCommand): PetSlashCommandTab {
@@ -347,25 +317,6 @@ function resolveClientExecution(
   return fallback;
 }
 
-function resolvePluginExecution(argumentHint: string | undefined): PetSlashCommandExecution {
-  return (argumentHint ?? "").trim() === "" ? "immediate" : "insert";
-}
-
-function normalizePluginCommands(
-  pluginCommands: readonly PetPluginSlashCommandInput[] | undefined,
-  provider: string | undefined,
-): PetPluginSlashCommandInput[] {
-  const normalized: PetPluginSlashCommandInput[] = [];
-  for (const command of pluginCommands ?? []) {
-    const name = normalizeCommandName(command.name);
-    if (!name) continue;
-    const normalizedCommand = { ...command, name };
-    if (!isPluginCommandCompatibleWithProvider(normalizedCommand, provider)) continue;
-    normalized.push(normalizedCommand);
-  }
-  return normalized;
-}
-
 function dedupeRemoteCommands(
   remote: readonly RemoteSlashCommand[] | undefined,
 ): RemoteSlashCommand[] {
@@ -394,22 +345,6 @@ function toClientPetCommand(command: ClientSlashCommand): PetSlashCommand {
   };
 }
 
-function toPluginPetCommand(command: PetPluginSlashCommandInput): PetSlashCommand {
-  return {
-    id: `plugin:${command.pluginId}:${command.name}`,
-    name: command.name,
-    insert: `/${command.name} `,
-    label:
-      lookupLabel(KNOWN_PLUGIN_COMMAND_LABELS, command.name) ??
-      (singleLine(command.description) || command.name),
-    tab: "command",
-    icon: "provider",
-    execution: resolvePluginExecution(command.argumentHint),
-    origin: "plugin",
-    pluginId: command.pluginId,
-  };
-}
-
 function toRemotePetCommand(command: RemoteSlashCommand): PetSlashCommand {
   const tab = resolveRemoteTab(command);
   return {
@@ -434,7 +369,7 @@ export function buildPetSlashCommandSections(
   const isDraftContext = input?.isDraftContext ?? false;
   const merged = mergeSlashCommandSources({
     builtIn: CLIENT_SLASH_COMMANDS,
-    plugins: normalizePluginCommands(input?.pluginCommands, input?.provider),
+    plugins: [],
     provider: dedupeRemoteCommands(input?.remote),
     onPluginCollision() {},
   });
@@ -450,8 +385,7 @@ export function buildPetSlashCommandSections(
       continue;
     }
 
-    if (entry.source === "plugin") {
-      commands.push(toPluginPetCommand(entry.command));
+    if (entry.source !== "provider") {
       continue;
     }
 
@@ -462,6 +396,9 @@ export function buildPetSlashCommandSections(
       commands.push(item);
     }
   }
+
+  commands.sort(compareByLabelLength);
+  skills.sort(compareByLabelLength);
 
   return { commands, skills };
 }

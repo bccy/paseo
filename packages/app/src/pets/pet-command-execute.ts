@@ -10,8 +10,6 @@
  */
 
 import type { Agent } from "@/stores/session-store";
-import type { PluginClientSlashCommand } from "@/plugins/client-slash-commands";
-import { executePluginClientSlashCommand } from "@/plugins/client-slash-commands/model";
 import type { ConfirmDialogInput } from "@/utils/confirm-dialog";
 import type { PetSlashCommand } from "./pet-slash-commands";
 
@@ -29,7 +27,6 @@ export interface PetCommandExecutionDeps {
   readonly insertText: (draftKey: string, text: string) => void;
   readonly showToast: (message: string, variant: PetCommandToastVariant) => void;
   readonly confirm: (input: ConfirmDialogInput) => Promise<boolean>;
-  readonly findPluginCommand: (command: PetSlashCommand) => PluginClientSlashCommand | undefined;
   readonly sendAgentMessage: (input: {
     serverId: string;
     agentId: string;
@@ -88,39 +85,6 @@ function isSameAgentTarget(
     initial.tabId === current.tabId &&
     initial.agentId === current.agentId
   );
-}
-
-async function runPluginImmediateCommand(
-  command: PetSlashCommand,
-  deps: PetCommandExecutionDeps,
-): Promise<void> {
-  const pluginCommand = deps.findPluginCommand(command);
-  if (!pluginCommand) {
-    deps.showToast(`「${command.label}」当前不可用`, "warning");
-    return;
-  }
-
-  let failed = false;
-  await new Promise<void>((resolve) => {
-    executePluginClientSlashCommand({
-      command: {
-        run: async (args: string) => {
-          await pluginCommand.run(args);
-          resolve();
-        },
-      },
-      args: "",
-      onError: (error) => {
-        failed = true;
-        deps.showToast(`执行「${command.label}」失败：${formatErrorReason(error)}`, "error");
-        resolve();
-      },
-    });
-  });
-
-  if (!failed) {
-    deps.showToast(`已执行：${command.label}`, "success");
-  }
 }
 
 async function runProviderImmediateCommand(
@@ -247,10 +211,6 @@ export async function executePetSlashCommand(input: {
   }
 
   // execution === "immediate"
-  if (command.origin === "plugin") {
-    await runPluginImmediateCommand(command, deps);
-    return;
-  }
   if (command.origin === "provider") {
     await runProviderImmediateCommand(command, context, deps);
     return;

@@ -1,12 +1,8 @@
 import { describe, expect, it } from "vitest";
-import {
-  buildPetSlashCommandSections,
-  type PetPluginSlashCommandInput,
-  type RemoteSlashCommand,
-} from "./pet-slash-commands";
+import { buildPetSlashCommandSections, type RemoteSlashCommand } from "./pet-slash-commands";
 
 describe("buildPetSlashCommandSections", () => {
-  it("returns only Paseo client commands with confirm execution when remote and plugin lists are empty", () => {
+  it("returns only Paseo client commands sorted by label length when remote list is empty", () => {
     expect(buildPetSlashCommandSections()).toEqual({
       commands: [
         {
@@ -36,20 +32,9 @@ describe("buildPetSlashCommandSections", () => {
     });
   });
 
-  it("hides built-in, plugin, and remote exit/clear/aliases in draft context while keeping other entries", () => {
+  it("hides built-in and remote exit/clear/aliases in draft context while keeping other entries", () => {
     const result = buildPetSlashCommandSections({
       isDraftContext: true,
-      pluginCommands: [
-        { pluginId: "plugin.demo", name: "clear", description: "插件版清空" },
-        { pluginId: "plugin.demo", name: "exit", description: "插件版退出" },
-        { pluginId: "plugin.demo", name: "new", description: "插件版新建" },
-        {
-          pluginId: "plugin.demo",
-          name: "sync-notes",
-          description: "同步项目笔记",
-          argumentHint: "",
-        },
-      ],
       remote: [
         { name: "clear", description: "Clear conversation", kind: "command" },
         { name: "exit", description: "Exit conversation", kind: "command" },
@@ -61,7 +46,7 @@ describe("buildPetSlashCommandSections", () => {
       ],
     });
 
-    expect(result.commands.map((item) => item.name)).toEqual(["sync-notes", "plan"]);
+    expect(result.commands.map((item) => item.name)).toEqual(["plan"]);
     expect(result.skills.map((item) => item.name)).toEqual(["paseo-advisor"]);
   });
 
@@ -90,16 +75,6 @@ describe("buildPetSlashCommandSections", () => {
     ]);
     expect(result.skills).toEqual([
       {
-        id: "provider:status",
-        name: "status",
-        insert: "/status ",
-        label: "Custom skill named status",
-        tab: "skill",
-        icon: "provider",
-        execution: "insert",
-        origin: "provider",
-      },
-      {
         id: "provider:custom-skill",
         name: "custom-skill",
         insert: "/custom-skill ",
@@ -114,6 +89,16 @@ describe("buildPetSlashCommandSections", () => {
         name: "constructor",
         insert: "/constructor ",
         label: "Build object",
+        tab: "skill",
+        icon: "provider",
+        execution: "insert",
+        origin: "provider",
+      },
+      {
+        id: "provider:status",
+        name: "status",
+        insert: "/status ",
+        label: "Custom skill named status",
         tab: "skill",
         icon: "provider",
         execution: "insert",
@@ -169,28 +154,27 @@ describe("buildPetSlashCommandSections", () => {
 
     const result = buildPetSlashCommandSections({ isDraftContext: true, remote });
 
-    expect(result.commands.map((item) => item.name)).toEqual([
-      "compact",
-      "swarm",
-      "browser",
-      "quick-check",
-    ]);
-    expect(result.skills.map((item) => item.name)).toEqual([
-      "paseo",
-      "conversations",
-      "win-power",
-      "swarm_monitor",
-      "paseo-custom-tool",
-      "release-nightly",
-      "agy-helper",
-      "headless-browser",
-      "api-guide",
-      "edge-extensions",
-      "deploy-workflow",
-      "canary-rollout",
-      "port-doctor",
-      "schema-audit",
-    ]);
+    expect(new Set(result.commands.map((item) => item.name))).toEqual(
+      new Set(["compact", "swarm", "browser", "quick-check"]),
+    );
+    expect(new Set(result.skills.map((item) => item.name))).toEqual(
+      new Set([
+        "paseo",
+        "conversations",
+        "win-power",
+        "swarm_monitor",
+        "paseo-custom-tool",
+        "release-nightly",
+        "agy-helper",
+        "headless-browser",
+        "api-guide",
+        "edge-extensions",
+        "deploy-workflow",
+        "canary-rollout",
+        "port-doctor",
+        "schema-audit",
+      ]),
+    );
   });
 
   it("maps built-in Chinese labels for all required commands and skills without leading slashes", () => {
@@ -289,15 +273,8 @@ describe("buildPetSlashCommandSections", () => {
     );
   });
 
-  it("assigns icons accurately across paseo, plugin, and provider origins", () => {
+  it("assigns icons accurately across paseo and provider origins", () => {
     const result = buildPetSlashCommandSections({
-      pluginCommands: [
-        {
-          pluginId: "my.plugin",
-          name: "paseo-plugin-cmd",
-          description: "插件自定义命令",
-        },
-      ],
       remote: [
         { name: "paseo", description: "Paseo skill", kind: "skill" },
         { name: "paseo-advisor", description: "Advisor", kind: "skill" },
@@ -313,7 +290,6 @@ describe("buildPetSlashCommandSections", () => {
     expect(iconByName).toEqual({
       exit: "paseo",
       clear: "paseo",
-      "paseo-plugin-cmd": "provider",
       paseox: "provider",
       compact: "provider",
       paseo: "paseo",
@@ -322,80 +298,76 @@ describe("buildPetSlashCommandSections", () => {
     });
   });
 
-  it("filters Antigravity-only plugin commands out of non-Antigravity sessions and localizes AGY/Codex skills", () => {
-    const pluginCommands: PetPluginSlashCommandInput[] = [
-      {
-        pluginId: "dsh-paseo",
-        name: "account",
-        description: "查看或切换这个智能体的 Antigravity 账号",
-        argumentHint: "[account]",
-      },
-      {
-        pluginId: "dsh-paseo",
-        name: "orchestrator",
-        description: "查看或切换编排器的规划/执行模型（如 default、quality、balanced）",
-        argumentHint: "[preset]",
-      },
-      {
-        pluginId: "dsh-paseo",
-        name: "genui",
-        description: "为当前会话启用 GenUI 交互组件指令",
-        argumentHint: "[prompt]",
-      },
-    ];
-
-    const dshResult = buildPetSlashCommandSections({
-      isDraftContext: true,
-      provider: "deepseek-harness-native",
-      pluginCommands,
-      remote: [
-        { name: "feedback", description: "记录对本次会话的反馈", kind: "command" },
-        { name: "permission", description: "切换权限预设", kind: "command" },
-      ],
-    });
-    expect(dshResult.commands.map((item) => [item.name, item.label, item.icon])).toEqual([
-      ["genui", "启用 GenUI 卡片", "provider"],
-      ["feedback", "记录会话反馈", "provider"],
-      ["permission", "切换权限与审批预设", "provider"],
-    ]);
-
+  it("localizes AGY/Codex/DSH skills and sorts both tabs from shortest to longest label", () => {
     const agyResult = buildPetSlashCommandSections({
       isDraftContext: true,
-      provider: "antigravity",
-      pluginCommands,
       remote: [
-        {
-          name: "swarm",
-          description: "(Preview & Quota Heavy) Run a swarm: several agents working in parallel",
-          kind: "skill",
-        },
+        { name: "grill-me", description: "Interview me", kind: "command" },
+        { name: "compact", description: "Compact", kind: "command" },
+        { name: "plan", description: "Plan", kind: "command" },
         {
           name: "usage",
           description: "Show session token usage and account quota",
           kind: "skill",
         },
+        {
+          name: "win-power",
+          description: "Manage power, Wake-on-LAN",
+          kind: "skill",
+        },
+        {
+          name: "swarm",
+          description: "(Preview & Quota Heavy) Run a swarm",
+          kind: "skill",
+        },
+        {
+          name: "paseo-committee",
+          description: "Form a committee",
+          kind: "skill",
+        },
+        {
+          name: "paseo-ios-release",
+          description: "Follow upstream and build IPA",
+          kind: "skill",
+        },
       ],
     });
-    expect(
-      agyResult.commands.map((item) => [item.name, item.label, item.execution, item.icon]),
-    ).toEqual([
-      ["account", "切换 AGY 账号", "insert", "provider"],
-      ["orchestrator", "切换编排器模型", "insert", "provider"],
-      ["genui", "启用 GenUI 卡片", "insert", "provider"],
-      ["usage", "查看额度用量", "immediate", "provider"],
+
+    expect(agyResult.commands.map((item) => item.label)).toEqual([
+      "计划模式",
+      "压缩上下文",
+      "查看额度用量",
+      "深度访谈对齐方案",
     ]);
-    expect(agyResult.skills.map((item) => [item.name, item.label, item.icon])).toEqual([
-      ["swarm", "启动蜂群协作", "provider"],
+    expect(agyResult.commands.find((item) => item.name === "usage")?.execution).toBe("immediate");
+    expect(agyResult.skills.map((item) => item.label)).toEqual([
+      "启动蜂群协作",
+      "双专家根因分析",
+      "跟版打包 iOS 安装包",
+      "Windows 远兮主机电源管理",
     ]);
 
     const codexResult = buildPetSlashCommandSections({
       isDraftContext: true,
-      provider: "codex",
-      pluginCommands,
       remote: [
+        {
+          name: "openai-docs",
+          description: "API first-timers, Codex/Work Q&A",
+          kind: "skill",
+        },
         {
           name: "create-statusline",
           description: "Build and enable a custom MCP statusline",
+          kind: "skill",
+        },
+        {
+          name: "imagegen",
+          description: "Generate or edit raster images",
+          kind: "skill",
+        },
+        {
+          name: "review-agent",
+          description: "Perform a read-only defect-first review",
           kind: "skill",
         },
         {
@@ -403,22 +375,14 @@ describe("buildPetSlashCommandSections", () => {
           description: "Orchestrate non-trivial code implementation",
           kind: "skill",
         },
-        { name: "imagegen", description: "Generate or edit raster images", kind: "skill" },
-        { name: "openai-docs", description: "API first-timers, Codex/Work Q&A", kind: "skill" },
-        {
-          name: "review-agent",
-          description: "Perform a read-only defect-first review",
-          kind: "skill",
-        },
       ],
     });
-    expect(codexResult.commands.map((item) => item.name)).toEqual(["genui"]);
-    expect(codexResult.skills.map((item) => [item.name, item.label])).toEqual([
-      ["create-statusline", "自定义状态栏"],
-      ["deepseek-build-review", "DeepSeek 并行实现审查"],
-      ["imagegen", "AI 生成与编辑图片"],
-      ["openai-docs", "OpenAI 文档与 API 问答"],
-      ["review-agent", "只读代码缺陷审查"],
+    expect(codexResult.skills.map((item) => item.label)).toEqual([
+      "自定义状态栏",
+      "只读代码缺陷审查",
+      "AI 生成与编辑图片",
+      "DeepSeek 并行实现审查",
+      "OpenAI 文档与 API 问答",
     ]);
   });
 
@@ -450,11 +414,6 @@ describe("buildPetSlashCommandSections", () => {
       "browser",
     ];
 
-    const pluginCommands: PetPluginSlashCommandInput[] = [
-      { pluginId: "p1", name: "plug-run", description: "立即执行插件", argumentHint: "   " },
-      { pluginId: "p1", name: "plug-arg", description: "带参插件", argumentHint: "<target>" },
-    ];
-
     const remote: RemoteSlashCommand[] = [
       ...immediateNames.map((name) => ({
         name,
@@ -472,12 +431,10 @@ describe("buildPetSlashCommandSections", () => {
       { name: "paseo-advisor", description: "Advisor", argumentHint: "", kind: "skill" },
     ];
 
-    const result = buildPetSlashCommandSections({ pluginCommands, remote });
+    const result = buildPetSlashCommandSections({ remote });
 
     expect(result.commands.find((item) => item.name === "exit")?.execution).toBe("confirm");
     expect(result.commands.find((item) => item.name === "clear")?.execution).toBe("confirm");
-    expect(result.commands.find((item) => item.name === "plug-run")?.execution).toBe("immediate");
-    expect(result.commands.find((item) => item.name === "plug-arg")?.execution).toBe("insert");
 
     for (const name of immediateNames) {
       expect(
@@ -496,20 +453,10 @@ describe("buildPetSlashCommandSections", () => {
     expect(result.skills.find((item) => item.name === "paseo-advisor")?.execution).toBe("insert");
   });
 
-  it("deduplicates by client > plugin > provider priority and preserves server ordering", () => {
+  it("deduplicates by client > provider priority and sorts each tab by label length", () => {
     const result = buildPetSlashCommandSections({
-      pluginCommands: [
-        // Collides with built-in client command -> client wins.
-        { pluginId: "p1", name: "clear", description: "插件版清空" },
-        // Collides with client alias -> client wins.
-        { pluginId: "p1", name: "new", description: "插件版新建" },
-        // Unique plugin command wins over provider duplicate and later plugin duplicate.
-        { pluginId: "p1", name: "deploy", description: "插件部署", argumentHint: "" },
-        { pluginId: "p2", name: "deploy", description: "重复插件部署", argumentHint: "<env>" },
-      ],
       remote: [
         { name: "clear", description: "Remote clear", kind: "command" },
-        { name: "deploy", description: "Remote deploy", kind: "command" },
         { name: "status", description: "Show status", kind: "command" },
         { name: "paseo-help", description: "Help skill", kind: "skill" },
         { name: "compact", description: "Compact context", kind: "command" },
@@ -520,21 +467,16 @@ describe("buildPetSlashCommandSections", () => {
       ],
     });
 
-    expect(result.commands.map((item) => `${item.origin}:${item.name}`)).toEqual([
-      "client:exit",
-      "client:clear",
-      "plugin:deploy",
-      "provider:status",
-      "provider:compact",
-      "provider:plan",
+    expect(result.commands.map((item) => `${item.origin}:${item.name}:${item.label}`)).toEqual([
+      "provider:status:查看状态",
+      "provider:plan:计划模式",
+      "provider:compact:压缩上下文",
+      "client:exit:归档当前会话",
+      "client:clear:清空并新建会话",
     ]);
-    expect(result.commands.find((item) => item.name === "deploy")).toMatchObject({
-      id: "plugin:p1:deploy",
-      label: "插件部署",
-      pluginId: "p1",
-      icon: "provider",
-      execution: "immediate",
-    });
-    expect(result.skills.map((item) => item.name)).toEqual(["paseo-help", "agent-browser"]);
+    expect(result.skills.map((item) => `${item.name}:${item.label}`)).toEqual([
+      "agent-browser:本地无头浏览器调试",
+      "paseo-help:Paseo 使用与排障帮助",
+    ]);
   });
 });

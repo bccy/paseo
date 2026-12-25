@@ -61,7 +61,6 @@ import { useToast } from "@/contexts/toast-context";
 import { useAppVisible } from "@/hooks/use-app-visible";
 import { archiveAgent } from "@/hooks/use-archive-agent";
 import { KeyboardTranslateView, useKeyboardShift } from "@/keyboard/shift";
-import { usePluginClientSlashCommands } from "@/plugins/client-slash-commands";
 import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-runtime";
 import { useDraftCommandConfigStore } from "@/stores/draft-command-config-store";
 import { generateDraftId } from "@/stores/draft-keys";
@@ -343,7 +342,6 @@ export function PetOverlay() {
  */
 function usePetCommandMenuController(input: {
   serverId: string;
-  workspaceId: string | null;
   workspaceKey: string | null;
   tabId: string | null;
   draftKey: string | null;
@@ -351,45 +349,23 @@ function usePetCommandMenuController(input: {
   menuVisible: boolean;
   onCloseMenu: () => void;
 }) {
-  const {
-    serverId,
-    workspaceId,
-    workspaceKey,
-    tabId,
-    draftKey,
-    agentId,
-    menuVisible,
-    onCloseMenu,
-  } = input;
+  const { serverId, workspaceKey, tabId, draftKey, agentId, menuVisible, onCloseMenu } = input;
   const toast = useToast();
 
-  const activeAgentMeta = useSessionStore(
-    useShallow((state) => {
-      if (!serverId || agentId === null) {
-        return { provider: "", workspaceId: null as string | null };
-      }
-      const session = state.sessions[serverId];
-      const agent = session?.agents?.get(agentId) ?? session?.agentDetails?.get(agentId) ?? null;
-      return {
-        provider: agent?.provider ?? "",
-        workspaceId: agent?.workspaceId ?? null,
-      };
-    }),
-  );
+  const activeAgentProvider = useSessionStore((state) => {
+    if (!serverId || agentId === null) return "";
+    const session = state.sessions[serverId];
+    const agent = session?.agents?.get(agentId) ?? session?.agentDetails?.get(agentId) ?? null;
+    return agent?.provider ?? "";
+  });
   const draftProvider = useDraftCommandConfigStore((state) => {
     if (agentId !== null || draftKey === null) return "";
     const draft = state.byDraftKey[draftKey];
     return draft?.status === "ready" ? draft.config.provider : "";
   });
-  const activeProvider = agentId !== null ? activeAgentMeta.provider : draftProvider;
+  const activeProvider = agentId !== null ? activeAgentProvider : draftProvider;
   const ProviderIcon = useProviderIcon(activeProvider, serverId);
 
-  const effectiveWorkspaceId = workspaceId ?? activeAgentMeta.workspaceId;
-  const pluginSlashCommands = usePluginClientSlashCommands({
-    serverId,
-    workspaceId: effectiveWorkspaceId,
-    agentId: agentId ?? "",
-  });
   const hostRuntimeClient = useHostRuntimeClient(serverId);
   const isHostConnected = useHostRuntimeIsConnected(serverId);
 
@@ -407,8 +383,6 @@ function usePetCommandMenuController(input: {
     tabId,
     agentId,
   };
-  const pluginSlashCommandsRef = useRef(pluginSlashCommands);
-  pluginSlashCommandsRef.current = pluginSlashCommands;
   const hostRuntimeRef = useRef({
     serverId,
     client: hostRuntimeClient,
@@ -428,26 +402,13 @@ function usePetCommandMenuController(input: {
     menuVisible,
   });
 
-  const pluginSlashCommandInputs = useMemo(
-    () =>
-      pluginSlashCommands.map((command) => ({
-        pluginId: command.pluginId,
-        name: command.name,
-        description: command.description,
-        argumentHint: command.argumentHint,
-      })),
-    [pluginSlashCommands],
-  );
-
   const sections = useMemo(
     () =>
       buildPetSlashCommandSections({
         remote: remoteSlashCommands,
-        pluginCommands: pluginSlashCommandInputs,
         isDraftContext: agentId === null,
-        provider: activeProvider,
       }),
-    [activeProvider, agentId, pluginSlashCommandInputs, remoteSlashCommands],
+    [agentId, remoteSlashCommands],
   );
 
   const selectSlashCommand = useCallback(
@@ -473,16 +434,6 @@ function usePetCommandMenuController(input: {
                 toast.show(message, { variant });
               },
               confirm: confirmDialog,
-              findPluginCommand: (target) => {
-                const list = pluginSlashCommandsRef.current;
-                return (
-                  (target.pluginId
-                    ? list.find(
-                        (item) => item.pluginId === target.pluginId && item.name === target.name,
-                      )
-                    : undefined) ?? list.find((item) => item.name === target.name)
-                );
-              },
               sendAgentMessage: async ({
                 serverId: targetServerId,
                 agentId: targetAgentId,
@@ -624,7 +575,6 @@ function PetOverlayContent() {
     selectSlashCommand,
   } = usePetCommandMenuController({
     serverId: chatSelection?.serverId ?? "",
-    workspaceId: chatSelection?.workspaceId ?? null,
     workspaceKey,
     tabId: focusedChat?.tabId ?? null,
     draftKey: focusedChat?.draftKey ?? null,

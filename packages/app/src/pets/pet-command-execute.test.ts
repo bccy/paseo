@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Agent } from "@/stores/session-store";
-import type { PluginClientSlashCommand } from "@/plugins/client-slash-commands";
 import type { PetSlashCommand } from "./pet-slash-commands";
 import {
   executePetSlashCommand,
@@ -39,7 +38,6 @@ function makeDeps(overrides: Partial<PetCommandExecutionDeps> = {}): PetCommandE
     insertText: vi.fn(),
     showToast: vi.fn(),
     confirm: vi.fn(async () => true),
-    findPluginCommand: vi.fn(() => undefined),
     sendAgentMessage: vi.fn(async () => {}),
     isHostConnected: vi.fn(() => true),
     hasClient: vi.fn(() => true),
@@ -184,64 +182,6 @@ describe("executePetSlashCommand", () => {
     await executePetSlashCommand({ command, context: makeContext(), deps });
 
     expect(deps.showToast).toHaveBeenCalledWith("执行「压缩上下文」失败：timeout", "error");
-  });
-
-  it("executes immediate plugin command without touching draft and reports success", async () => {
-    const run = vi.fn(async () => {});
-    const pluginCommand: PluginClientSlashCommand = {
-      pluginId: "plugin-a",
-      name: "sync",
-      description: "同步",
-      argumentHint: "",
-      run,
-    };
-    const deps = makeDeps({ findPluginCommand: vi.fn(() => pluginCommand) });
-    const command: PetSlashCommand = {
-      id: "plugin:plugin-a:sync",
-      name: "sync",
-      insert: "/sync ",
-      label: "同步",
-      tab: "command",
-      icon: "provider",
-      execution: "immediate",
-      origin: "plugin",
-      pluginId: "plugin-a",
-    };
-
-    await executePetSlashCommand({ command, context: makeContext(), deps });
-
-    expect(run).toHaveBeenCalledWith("");
-    expect(deps.insertText).not.toHaveBeenCalled();
-    expect(deps.showToast).toHaveBeenCalledWith("已执行：同步", "success");
-  });
-
-  it("shows only error toast when immediate plugin command fails", async () => {
-    const pluginCommand: PluginClientSlashCommand = {
-      pluginId: "plugin-a",
-      name: "sync",
-      description: "同步",
-      argumentHint: "",
-      run: vi.fn(async () => {
-        throw new Error("boom");
-      }),
-    };
-    const deps = makeDeps({ findPluginCommand: vi.fn(() => pluginCommand) });
-    const command: PetSlashCommand = {
-      id: "plugin:plugin-a:sync",
-      name: "sync",
-      insert: "/sync ",
-      label: "同步",
-      tab: "command",
-      icon: "provider",
-      execution: "immediate",
-      origin: "plugin",
-      pluginId: "plugin-a",
-    };
-
-    await executePetSlashCommand({ command, context: makeContext(), deps });
-
-    expect(deps.showToast).toHaveBeenCalledTimes(1);
-    expect(deps.showToast).toHaveBeenCalledWith("执行「同步」失败：boom", "error");
   });
 
   it("leaves draft and session untouched when confirm dialog is cancelled", async () => {
