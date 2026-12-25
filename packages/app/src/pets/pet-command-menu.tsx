@@ -10,7 +10,6 @@ import {
   type NativeSyntheticEvent,
 } from "react-native";
 import { Image } from "expo-image";
-import Puzzle from "lucide-react-native/icons/puzzle";
 import { StyleSheet as ThemedStyleSheet, withUnistyles } from "react-native-unistyles";
 import type { ProviderIconComponent } from "@/components/provider-icons";
 import { mutedIconColorMapping } from "@/components/ui/icon-color";
@@ -32,9 +31,6 @@ import type { PetSlashCommand, PetSlashCommandTab } from "./pet-slash-commands";
 
 /** Paseo's own mark, so its commands and skills are visually distinct. */
 const PASEO_MARK = require("../../assets/images/favicon-light.png");
-
-/** Theme-reactive plugin icon without calling `useUnistyles()`. */
-const ThemedPluginIcon = withUnistyles(Puzzle, mutedIconColorMapping);
 
 type SizedIconComponent = ComponentType<{ size: number }>;
 
@@ -81,9 +77,6 @@ function CommandItemIcon({
 }) {
   if (icon === "paseo") {
     return <Image source={PASEO_MARK} style={styles.menuItemMark} contentFit="contain" />;
-  }
-  if (icon === "plugin") {
-    return <ThemedPluginIcon size={16} />;
   }
   return <ThemedProviderIcon size={16} />;
 }

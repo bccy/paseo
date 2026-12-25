@@ -15,7 +15,7 @@ import {
 import { mergeSlashCommandSources } from "@/plugins/client-slash-commands/model";
 
 export type PetSlashCommandTab = "command" | "skill";
-export type PetSlashCommandIconKind = "paseo" | "plugin" | "provider";
+export type PetSlashCommandIconKind = "paseo" | "provider";
 export type PetSlashCommandExecution = "immediate" | "confirm" | "insert";
 export type PetSlashCommandOrigin = "client" | "plugin" | "provider";
 
@@ -57,7 +57,21 @@ export interface BuildPetSlashCommandSectionsInput {
   readonly remote?: readonly RemoteSlashCommand[];
   readonly pluginCommands?: readonly PetPluginSlashCommandInput[];
   readonly isDraftContext?: boolean;
+  /** Current focused agent/draft provider id (e.g. `antigravity`, `codex`, `deepseek-harness-native`). */
+  readonly provider?: string;
 }
+
+/** Concise Chinese labels for known plugin-contributed slash commands. */
+const KNOWN_PLUGIN_COMMAND_LABELS: Readonly<Record<string, string>> = {
+  account: "切换 AGY 账号",
+  orchestrator: "切换编排器模型",
+  genui: "启用 GenUI 卡片",
+  "genui-demo": "插入 GenUI 演示卡片",
+  "genui-gallery": "打开 GenUI 组件画廊",
+};
+
+/** Plugin slash commands that only apply to Antigravity sessions. */
+const ANTIGRAVITY_ONLY_PLUGIN_COMMANDS = new Set<string>(["account", "orchestrator"]);
 
 /** Chinese labels for Paseo's built-in client-side slash commands. */
 const CLIENT_COMMAND_LABELS: Readonly<Record<ClientSlashCommandKind, string>> = {
@@ -101,6 +115,8 @@ const KNOWN_COMMAND_LABELS: Readonly<Record<string, string>> = {
   "extra-usage": "查看附加额度",
   heapdump: "导出内存快照",
   new: "新建会话",
+  feedback: "记录会话反馈",
+  permission: "切换权限与审批预设",
 };
 
 /** Chinese labels for common skills surfaced through slash commands. */
@@ -122,8 +138,35 @@ const KNOWN_SKILL_LABELS: Readonly<Record<string, string>> = {
   "release-beta": "发布 Paseo 测试版",
   "release-stable": "发布 Paseo 正式版",
   "win-power": "Windows 远兮主机电源管理",
+  swarm: "启动蜂群协作",
   swarm_monitor: "蜂群停滞巡检",
+  swarm_narrator: "蜂群总览解说",
   swarm_pane: "蜂群概览面板",
+  usage: "查看用量与额度",
+  "create-statusline": "自定义状态栏",
+  "deepseek-build-review": "DeepSeek 并行实现审查",
+  imagegen: "AI 生成与编辑图片",
+  "openai-docs": "OpenAI 文档与 API 问答",
+  "review-agent": "只读代码缺陷审查",
+  "skill-creator": "创建与更新技能",
+  "skill-installer": "安装 Codex 技能",
+  "match-settings-to-the-task": "按任务调整设置",
+  "magpie-route-check": "核查 Magpie 路由通道",
+  "dsh-doc": "查询 DSH 功能与插件文档",
+  "dsh-orchestration": "DSH 多代理编排协作",
+  "dsh-upgrade-plugin": "修复升级后 DSH 插件",
+  office: "处理 Office 与 PDF 文件",
+  automation: "设计后台定时自动化",
+  document_deliverables: "生成交付文档",
+  generative_ui: "生成交互式页面组件",
+  "mcp-app-development": "开发 MCP 应用",
+  memory: "查看与管理记忆",
+  "migrate-agent-settings": "迁移代理配置与技能",
+  "migrate-workflows": "迁移旧版工作流",
+  "permissioned-github": "授权访问 GitHub",
+  plugin: "管理与开发插件",
+  theme: "定制界面主题",
+  "ui-plugin-navigation": "导航界面插件面板",
 };
 
 /**
@@ -225,7 +268,39 @@ function looksLikeSkillDescription(description: string): boolean {
   return (englishWords?.length ?? 0) >= SKILL_DESCRIPTION_MIN_ENGLISH_WORDS;
 }
 
+function isAntigravityProvider(provider: string | undefined): boolean {
+  const normalized = (provider ?? "").trim().toLowerCase();
+  if (!normalized) return false;
+  return (
+    normalized === "antigravity" ||
+    normalized.startsWith("antigravity/") ||
+    normalized.startsWith("antigravity-")
+  );
+}
+
+function isPluginCommandCompatibleWithProvider(
+  command: PetPluginSlashCommandInput,
+  provider: string | undefined,
+): boolean {
+  const normalizedProvider = (provider ?? "").trim();
+  if (!normalizedProvider) return true;
+  if (
+    ANTIGRAVITY_ONLY_PLUGIN_COMMANDS.has(command.name) ||
+    /\bantigravity\b/i.test(command.description)
+  ) {
+    return isAntigravityProvider(normalizedProvider);
+  }
+  return true;
+}
+
+function isUsageQuotaCommand(command: RemoteSlashCommand): boolean {
+  return command.name === "usage" && /\b(token usage|account quota)\b/i.test(command.description);
+}
+
 function resolveRemoteTab(command: RemoteSlashCommand): PetSlashCommandTab {
+  if (isUsageQuotaCommand(command)) {
+    return "command";
+  }
   if (command.kind?.trim().toLowerCase() === "skill") {
     return "skill";
   }
@@ -278,12 +353,15 @@ function resolvePluginExecution(argumentHint: string | undefined): PetSlashComma
 
 function normalizePluginCommands(
   pluginCommands: readonly PetPluginSlashCommandInput[] | undefined,
+  provider: string | undefined,
 ): PetPluginSlashCommandInput[] {
   const normalized: PetPluginSlashCommandInput[] = [];
   for (const command of pluginCommands ?? []) {
     const name = normalizeCommandName(command.name);
     if (!name) continue;
-    normalized.push({ ...command, name });
+    const normalizedCommand = { ...command, name };
+    if (!isPluginCommandCompatibleWithProvider(normalizedCommand, provider)) continue;
+    normalized.push(normalizedCommand);
   }
   return normalized;
 }
@@ -321,9 +399,11 @@ function toPluginPetCommand(command: PetPluginSlashCommandInput): PetSlashComman
     id: `plugin:${command.pluginId}:${command.name}`,
     name: command.name,
     insert: `/${command.name} `,
-    label: singleLine(command.description) || command.name,
+    label:
+      lookupLabel(KNOWN_PLUGIN_COMMAND_LABELS, command.name) ??
+      (singleLine(command.description) || command.name),
     tab: "command",
-    icon: "plugin",
+    icon: "provider",
     execution: resolvePluginExecution(command.argumentHint),
     origin: "plugin",
     pluginId: command.pluginId,
@@ -354,7 +434,7 @@ export function buildPetSlashCommandSections(
   const isDraftContext = input?.isDraftContext ?? false;
   const merged = mergeSlashCommandSources({
     builtIn: CLIENT_SLASH_COMMANDS,
-    plugins: normalizePluginCommands(input?.pluginCommands),
+    plugins: normalizePluginCommands(input?.pluginCommands, input?.provider),
     provider: dedupeRemoteCommands(input?.remote),
     onPluginCollision() {},
   });

@@ -445,8 +445,9 @@ function usePetCommandMenuController(input: {
         remote: remoteSlashCommands,
         pluginCommands: pluginSlashCommandInputs,
         isDraftContext: agentId === null,
+        provider: activeProvider,
       }),
-    [agentId, pluginSlashCommandInputs, remoteSlashCommands],
+    [activeProvider, agentId, pluginSlashCommandInputs, remoteSlashCommands],
   );
 
   const selectSlashCommand = useCallback(

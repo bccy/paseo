@@ -313,13 +313,113 @@ describe("buildPetSlashCommandSections", () => {
     expect(iconByName).toEqual({
       exit: "paseo",
       clear: "paseo",
-      "paseo-plugin-cmd": "plugin",
+      "paseo-plugin-cmd": "provider",
       paseox: "provider",
       compact: "provider",
       paseo: "paseo",
       "paseo-advisor": "paseo",
       "agent-browser": "provider",
     });
+  });
+
+  it("filters Antigravity-only plugin commands out of non-Antigravity sessions and localizes AGY/Codex skills", () => {
+    const pluginCommands: PetPluginSlashCommandInput[] = [
+      {
+        pluginId: "dsh-paseo",
+        name: "account",
+        description: "查看或切换这个智能体的 Antigravity 账号",
+        argumentHint: "[account]",
+      },
+      {
+        pluginId: "dsh-paseo",
+        name: "orchestrator",
+        description: "查看或切换编排器的规划/执行模型（如 default、quality、balanced）",
+        argumentHint: "[preset]",
+      },
+      {
+        pluginId: "dsh-paseo",
+        name: "genui",
+        description: "为当前会话启用 GenUI 交互组件指令",
+        argumentHint: "[prompt]",
+      },
+    ];
+
+    const dshResult = buildPetSlashCommandSections({
+      isDraftContext: true,
+      provider: "deepseek-harness-native",
+      pluginCommands,
+      remote: [
+        { name: "feedback", description: "记录对本次会话的反馈", kind: "command" },
+        { name: "permission", description: "切换权限预设", kind: "command" },
+      ],
+    });
+    expect(dshResult.commands.map((item) => [item.name, item.label, item.icon])).toEqual([
+      ["genui", "启用 GenUI 卡片", "provider"],
+      ["feedback", "记录会话反馈", "provider"],
+      ["permission", "切换权限与审批预设", "provider"],
+    ]);
+
+    const agyResult = buildPetSlashCommandSections({
+      isDraftContext: true,
+      provider: "antigravity",
+      pluginCommands,
+      remote: [
+        {
+          name: "swarm",
+          description: "(Preview & Quota Heavy) Run a swarm: several agents working in parallel",
+          kind: "skill",
+        },
+        {
+          name: "usage",
+          description: "Show session token usage and account quota",
+          kind: "skill",
+        },
+      ],
+    });
+    expect(
+      agyResult.commands.map((item) => [item.name, item.label, item.execution, item.icon]),
+    ).toEqual([
+      ["account", "切换 AGY 账号", "insert", "provider"],
+      ["orchestrator", "切换编排器模型", "insert", "provider"],
+      ["genui", "启用 GenUI 卡片", "insert", "provider"],
+      ["usage", "查看额度用量", "immediate", "provider"],
+    ]);
+    expect(agyResult.skills.map((item) => [item.name, item.label, item.icon])).toEqual([
+      ["swarm", "启动蜂群协作", "provider"],
+    ]);
+
+    const codexResult = buildPetSlashCommandSections({
+      isDraftContext: true,
+      provider: "codex",
+      pluginCommands,
+      remote: [
+        {
+          name: "create-statusline",
+          description: "Build and enable a custom MCP statusline",
+          kind: "skill",
+        },
+        {
+          name: "deepseek-build-review",
+          description: "Orchestrate non-trivial code implementation",
+          kind: "skill",
+        },
+        { name: "imagegen", description: "Generate or edit raster images", kind: "skill" },
+        { name: "openai-docs", description: "API first-timers, Codex/Work Q&A", kind: "skill" },
+        {
+          name: "review-agent",
+          description: "Perform a read-only defect-first review",
+          kind: "skill",
+        },
+      ],
+    });
+    expect(codexResult.commands.map((item) => item.name)).toEqual(["genui"]);
+    expect(codexResult.skills.map((item) => [item.name, item.label])).toEqual([
+      ["create-statusline", "自定义状态栏"],
+      ["deepseek-build-review", "DeepSeek 并行实现审查"],
+      ["imagegen", "AI 生成与编辑图片"],
+      ["openai-docs", "OpenAI 文档与 API 问答"],
+      ["review-agent", "只读代码缺陷审查"],
+    ]);
   });
 
   it("assigns execution policies across confirm, immediate, and insert", () => {
@@ -432,7 +532,7 @@ describe("buildPetSlashCommandSections", () => {
       id: "plugin:p1:deploy",
       label: "插件部署",
       pluginId: "p1",
-      icon: "plugin",
+      icon: "provider",
       execution: "immediate",
     });
     expect(result.skills.map((item) => item.name)).toEqual(["paseo-help", "agent-browser"]);
