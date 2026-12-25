@@ -54,10 +54,17 @@ import Animated, {
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useShallow } from "zustand/shallow";
+import { buildDraftAgentSetup } from "@/client-slash-commands";
+import { useProviderIcon } from "@/components/provider-icons";
 import { resolveFocusedChatTarget } from "@/composer/focused-chat-target";
 import { useToast } from "@/contexts/toast-context";
 import { useAppVisible } from "@/hooks/use-app-visible";
+import { archiveAgent } from "@/hooks/use-archive-agent";
 import { KeyboardTranslateView, useKeyboardShift } from "@/keyboard/shift";
+import { usePluginClientSlashCommands } from "@/plugins/client-slash-commands";
+import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-runtime";
+import { useDraftCommandConfigStore } from "@/stores/draft-command-config-store";
+import { generateDraftId } from "@/stores/draft-keys";
 import { useDraftStore } from "@/stores/draft-store";
 import {
   useActiveWorkspaceSelection,
@@ -67,6 +74,8 @@ import { usePetLedgeStore, selectPetLedgeClaim } from "@/stores/pet-ledge-store"
 import { useSessionStore } from "@/stores/session-store";
 import { useWorkspaceLayoutStore } from "@/stores/workspace-layout-store";
 import { useWorkspaceTabSwitcherStore } from "@/stores/workspace-tab-switcher-store";
+import { generateMessageId } from "@/types/stream";
+import { confirmDialog } from "@/utils/confirm-dialog";
 import { buildWorkspaceTabPersistenceKey } from "@/workspace-tabs/model";
 import { createPetActivitySelector, createPetTodoListSelector } from "../pets/pet-activity";
 import {
@@ -113,7 +122,11 @@ import {
   snapPetToPeekEdge,
 } from "../pets/ledge";
 import { insertLatestPhotoIntoDraft } from "../pets/pet-latest-photo";
-import { buildPetSlashCommands, type PetSlashCommand } from "../pets/pet-slash-commands";
+import {
+  executePetSlashCommand,
+  type PetCommandExecutionContext,
+} from "../pets/pet-command-execute";
+import { buildPetSlashCommandSections, type PetSlashCommand } from "../pets/pet-slash-commands";
 import { resolvePetPhotoFeedback } from "../pets/pet-photo-feedback";
 import { resolveTapBurstAction, TAP_BURST_WINDOW_MS } from "../pets/pet-taps";
 import { usePetCommandsQuery } from "../pets/use-pet-commands-query";
@@ -324,6 +337,209 @@ export function PetOverlay() {
   return <PetOverlayContent />;
 }
 
+/**
+ * Resolves the desk pet's slash-command sections, active provider icon, and
+ * execution handler for the currently focused chat target.
+ */
+function usePetCommandMenuController(input: {
+  serverId: string;
+  workspaceId: string | null;
+  workspaceKey: string | null;
+  tabId: string | null;
+  draftKey: string | null;
+  agentId: string | null;
+  menuVisible: boolean;
+  onCloseMenu: () => void;
+}) {
+  const {
+    serverId,
+    workspaceId,
+    workspaceKey,
+    tabId,
+    draftKey,
+    agentId,
+    menuVisible,
+    onCloseMenu,
+  } = input;
+  const toast = useToast();
+
+  const activeAgentMeta = useSessionStore(
+    useShallow((state) => {
+      if (!serverId || agentId === null) {
+        return { provider: "", workspaceId: null as string | null };
+      }
+      const session = state.sessions[serverId];
+      const agent = session?.agents?.get(agentId) ?? session?.agentDetails?.get(agentId) ?? null;
+      return {
+        provider: agent?.provider ?? "",
+        workspaceId: agent?.workspaceId ?? null,
+      };
+    }),
+  );
+  const draftProvider = useDraftCommandConfigStore((state) => {
+    if (agentId !== null || draftKey === null) return "";
+    const draft = state.byDraftKey[draftKey];
+    return draft?.status === "ready" ? draft.config.provider : "";
+  });
+  const activeProvider = agentId !== null ? activeAgentMeta.provider : draftProvider;
+  const ProviderIcon = useProviderIcon(activeProvider, serverId);
+
+  const effectiveWorkspaceId = workspaceId ?? activeAgentMeta.workspaceId;
+  const pluginSlashCommands = usePluginClientSlashCommands({
+    serverId,
+    workspaceId: effectiveWorkspaceId,
+    agentId: agentId ?? "",
+  });
+  const hostRuntimeClient = useHostRuntimeClient(serverId);
+  const isHostConnected = useHostRuntimeIsConnected(serverId);
+
+  const focusedCommandContextRef = useRef<PetCommandExecutionContext>({
+    serverId: "",
+    workspaceKey: null,
+    draftKey: null,
+    tabId: null,
+    agentId: null,
+  });
+  focusedCommandContextRef.current = {
+    serverId,
+    workspaceKey,
+    draftKey,
+    tabId,
+    agentId,
+  };
+  const pluginSlashCommandsRef = useRef(pluginSlashCommands);
+  pluginSlashCommandsRef.current = pluginSlashCommands;
+  const hostRuntimeRef = useRef({
+    serverId,
+    client: hostRuntimeClient,
+    isConnected: isHostConnected,
+  });
+  hostRuntimeRef.current = {
+    serverId,
+    client: hostRuntimeClient,
+    isConnected: isHostConnected,
+  };
+  const confirmInFlightRef = useRef(false);
+
+  const remoteSlashCommands = usePetCommandsQuery({
+    serverId,
+    agentId,
+    draftKey,
+    menuVisible,
+  });
+
+  const pluginSlashCommandInputs = useMemo(
+    () =>
+      pluginSlashCommands.map((command) => ({
+        pluginId: command.pluginId,
+        name: command.name,
+        description: command.description,
+        argumentHint: command.argumentHint,
+      })),
+    [pluginSlashCommands],
+  );
+
+  const sections = useMemo(
+    () =>
+      buildPetSlashCommandSections({
+        remote: remoteSlashCommands,
+        pluginCommands: pluginSlashCommandInputs,
+        isDraftContext: agentId === null,
+      }),
+    [agentId, pluginSlashCommandInputs, remoteSlashCommands],
+  );
+
+  const selectSlashCommand = useCallback(
+    (command: PetSlashCommand) => {
+      onCloseMenu();
+      if (command.execution === "confirm" && confirmInFlightRef.current) {
+        return;
+      }
+      const snapshot = focusedCommandContextRef.current;
+      const run = async () => {
+        if (command.execution === "confirm") {
+          confirmInFlightRef.current = true;
+        }
+        try {
+          await executePetSlashCommand({
+            command,
+            context: snapshot,
+            deps: {
+              insertText: (targetDraftKey, text) => {
+                useDraftStore.getState().requestTextInsert({ draftKey: targetDraftKey, text });
+              },
+              showToast: (message, variant) => {
+                toast.show(message, { variant });
+              },
+              confirm: confirmDialog,
+              findPluginCommand: (target) => {
+                const list = pluginSlashCommandsRef.current;
+                return (
+                  (target.pluginId
+                    ? list.find(
+                        (item) => item.pluginId === target.pluginId && item.name === target.name,
+                      )
+                    : undefined) ?? list.find((item) => item.name === target.name)
+                );
+              },
+              sendAgentMessage: async ({
+                serverId: targetServerId,
+                agentId: targetAgentId,
+                text,
+              }) => {
+                const runtime = hostRuntimeRef.current;
+                if (runtime.serverId !== targetServerId || !runtime.client) {
+                  throw new Error("主机连接不可用");
+                }
+                await runtime.client.sendAgentMessage(targetAgentId, text, {
+                  messageId: generateMessageId(),
+                });
+              },
+              hasClient: (targetServerId) =>
+                hostRuntimeRef.current.serverId === targetServerId &&
+                hostRuntimeRef.current.client !== null,
+              isHostConnected: (targetServerId) =>
+                hostRuntimeRef.current.serverId === targetServerId &&
+                hostRuntimeRef.current.isConnected,
+              getAgent: (targetServerId, targetAgentId) => {
+                const session = useSessionStore.getState().sessions[targetServerId];
+                return (
+                  session?.agents?.get(targetAgentId) ??
+                  session?.agentDetails?.get(targetAgentId) ??
+                  null
+                );
+              },
+              getCurrentTarget: () => focusedCommandContextRef.current,
+              unpinAgent: (key, targetAgentId) => {
+                useWorkspaceLayoutStore.getState().unpinAgent(key, targetAgentId);
+              },
+              replaceTabWithDraft: (key, targetTabId, agent) => {
+                useWorkspaceLayoutStore.getState().replaceTab(key, targetTabId, {
+                  kind: "draft",
+                  draftId: generateDraftId(),
+                  setup: buildDraftAgentSetup(agent),
+                });
+              },
+              closeTab: (key, targetTabId) => {
+                useWorkspaceLayoutStore.getState().closeTab(key, targetTabId);
+              },
+              archiveAgent,
+            },
+          });
+        } finally {
+          if (command.execution === "confirm") {
+            confirmInFlightRef.current = false;
+          }
+        }
+      };
+      void run();
+    },
+    [onCloseMenu, toast],
+  );
+
+  return { sections, ProviderIcon, selectSlashCommand };
+}
+
 function PetOverlayContent() {
   const { width, height } = useWindowDimensions();
   const { top: topInset, bottom: bottomInset } = useSafeAreaInsets();
@@ -391,6 +607,8 @@ function PetOverlayContent() {
   focusedDraftKeyRef.current = focusedChat?.draftKey ?? null;
   const [commandMenuVisible, setCommandMenuVisible] = useState(false);
 
+  const closeCommandMenu = useCallback(() => setCommandMenuVisible(false), []);
+
   // Server-side slash commands (model, mode, compact, …). The composer lists
   // these through the same hook; the pet sits at the app root, outside the
   // composer tree, so for a draft it reads the focused draft's command target
@@ -399,19 +617,20 @@ function PetOverlayContent() {
   // and merely focusing a draft tab must not leave an empty one behind. A draft
   // without a usable target stays disabled and shows only Paseo's local
   // commands — never another agent's cached list.
-  const petServerId = chatSelection?.serverId ?? "";
-  const petAgentId = focusedChat?.agentId ?? null;
-  const remoteSlashCommands = usePetCommandsQuery({
-    serverId: petServerId,
-    agentId: petAgentId,
+  const {
+    sections: slashCommandSections,
+    ProviderIcon,
+    selectSlashCommand,
+  } = usePetCommandMenuController({
+    serverId: chatSelection?.serverId ?? "",
+    workspaceId: chatSelection?.workspaceId ?? null,
+    workspaceKey,
+    tabId: focusedChat?.tabId ?? null,
     draftKey: focusedChat?.draftKey ?? null,
+    agentId: focusedChat?.agentId ?? null,
     menuVisible: commandMenuVisible,
+    onCloseMenu: closeCommandMenu,
   });
-
-  const slashCommands = useMemo<PetSlashCommand[]>(
-    () => buildPetSlashCommands(remoteSlashCommands),
-    [remoteSlashCommands],
-  );
 
   // ---- pose trigger state --------------------------------------------------
   // These are refs, not state: the 500ms tick resolves the pose and is the only
@@ -1060,15 +1279,6 @@ function PetOverlayContent() {
     setCommandMenuVisible(true);
   }, [resetTapBurst]);
 
-  const closeCommandMenu = useCallback(() => setCommandMenuVisible(false), []);
-
-  const selectSlashCommand = useCallback((command: PetSlashCommand) => {
-    setCommandMenuVisible(false);
-    const draftKey = focusedDraftKeyRef.current;
-    if (draftKey === null) return;
-    useDraftStore.getState().requestTextInsert({ draftKey, text: command.insert });
-  }, []);
-
   const handleTapEnd = useCallback(() => {
     tapBurstCountRef.current += 1;
     const nextCount = tapBurstCountRef.current;
@@ -1390,7 +1600,9 @@ function PetOverlayContent() {
       </KeyboardTranslateView>
       <PetCommandMenu
         visible={commandMenuVisible}
-        commands={slashCommands}
+        commands={slashCommandSections.commands}
+        skills={slashCommandSections.skills}
+        ProviderIcon={ProviderIcon}
         onSelect={selectSlashCommand}
         onClose={closeCommandMenu}
         bottomInset={bottomInset}

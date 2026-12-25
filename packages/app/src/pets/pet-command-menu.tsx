@@ -1,10 +1,22 @@
-import { memo, useCallback, useEffect, useMemo } from "react";
-import { BackHandler, ScrollView, StyleSheet, Text, View } from "react-native";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import {
+  BackHandler,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+  type LayoutChangeEvent,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+} from "react-native";
 import { Image } from "expo-image";
+import Puzzle from "lucide-react-native/icons/puzzle";
+import { StyleSheet as ThemedStyleSheet, withUnistyles } from "react-native-unistyles";
+import type { ProviderIconComponent } from "@/components/provider-icons";
+import { mutedIconColorMapping } from "@/components/ui/icon-color";
 import { PressHighlight } from "@/components/ui/press-highlight";
-import { DshIcon } from "@/components/icons/dsh-icon";
-import { StyleSheet as ThemedStyleSheet } from "react-native-unistyles";
-import type { PetSlashCommand } from "./pet-slash-commands";
+import { inlineUnistylesStyle } from "@/styles/unistyles-inline-style";
+import type { PetSlashCommand, PetSlashCommandTab } from "./pet-slash-commands";
 
 /**
  * The desk pet's slash-command sheet.
@@ -18,69 +30,188 @@ import type { PetSlashCommand } from "./pet-slash-commands";
  * must not depend on a particular screen's bottom-sheet provider.
  */
 
-/** Paseo's own mark, so its commands are visually distinct from DSH's. */
+/** Paseo's own mark, so its commands and skills are visually distinct. */
 const PASEO_MARK = require("../../assets/images/favicon-light.png");
 
-/**
- * Lets the content container grow to the viewport when the row's label is short,
- * so the pressable inside can fill the row. A plain object rather than a Unistyles
- * style: `contentContainerStyle` is the documented trap (docs/unistyles.md).
- */
-const ROW_SCROLL_CONTENT_STYLE = { flexGrow: 1 } as const;
+/** Theme-reactive plugin icon without calling `useUnistyles()`. */
+const ThemedPluginIcon = withUnistyles(Puzzle, mutedIconColorMapping);
+
+type SizedIconComponent = ComponentType<{ size: number }>;
+
+const themedProviderIconCache = new WeakMap<ProviderIconComponent, SizedIconComponent>();
 
 /**
- * One command row.
- *
- * A `memo` component rather than an inline render function: the row sits in a
- * horizontally scrolling `ScrollView`, and re-creating its `onPress` on every
- * parent render both re-renders the row and breaks the scroll view's ability to
- * keep a stable child.
+ * Wraps a provider icon with `withUnistyles` once per component reference so
+ * theme switches repaint the glyph without calling `useUnistyles()` or
+ * remounting the icon node on every render.
  */
+function getThemedProviderIcon(ProviderIcon: ProviderIconComponent): SizedIconComponent {
+  const cached = themedProviderIconCache.get(ProviderIcon);
+  if (cached) return cached;
+  const Wrapped = withUnistyles(ProviderIcon, mutedIconColorMapping);
+  function ThemedProviderIcon({ size }: { size: number }) {
+    return <Wrapped size={size} />;
+  }
+  ThemedProviderIcon.displayName = `PetThemedProviderIcon(${ProviderIcon.displayName ?? ProviderIcon.name ?? "Provider"})`;
+  themedProviderIconCache.set(ProviderIcon, ThemedProviderIcon);
+  return ThemedProviderIcon;
+}
+
+/**
+ * Theme-free content container style for vertical command lists:
+ * `contentContainerStyle` is a documented Unistyles trap (`docs/unistyles.md`).
+ */
+const LIST_SCROLL_CONTENT_STYLE = { paddingBottom: 4 } as const;
+
+const TAB_SELECTED_STATE = { selected: true } as const;
+const TAB_UNSELECTED_STATE = { selected: false } as const;
+
+function buildRowAccessibilityLabel(command: PetSlashCommand): string {
+  if (command.execution === "insert") return `${command.label}，填入输入框`;
+  if (command.execution === "confirm") return `${command.label}，确认后执行`;
+  return `${command.label}，立即执行`;
+}
+
+function CommandItemIcon({
+  icon,
+  ThemedProviderIcon,
+}: {
+  icon: PetSlashCommand["icon"];
+  ThemedProviderIcon: SizedIconComponent;
+}) {
+  if (icon === "paseo") {
+    return <Image source={PASEO_MARK} style={styles.menuItemMark} contentFit="contain" />;
+  }
+  if (icon === "plugin") {
+    return <ThemedPluginIcon size={16} />;
+  }
+  return <ThemedProviderIcon size={16} />;
+}
+
 const CommandRow = memo(function CommandRow({
   command,
+  ThemedProviderIcon,
   onSelect,
 }: {
   command: PetSlashCommand;
+  ThemedProviderIcon: SizedIconComponent;
   onSelect: (command: PetSlashCommand) => void;
 }) {
   const handlePress = useCallback(() => onSelect(command), [onSelect, command]);
   return (
-    <ScrollView
-      horizontal
-      showsHorizontalScrollIndicator={false}
-      style={styles.menuItemScroll}
-      contentContainerStyle={ROW_SCROLL_CONTENT_STYLE}
+    <PressHighlight
+      accessibilityRole="button"
+      accessibilityLabel={buildRowAccessibilityLabel(command)}
+      onPress={handlePress}
+      style={styles.menuItem}
     >
-      {/*
-        The row scrolls, so the ScrollView has to own the gesture: a pressable
-        wrapping it would swallow the horizontal drag before the scroll view ever
-        sees it. The pressable therefore sits inside and fills the row: the content
-        container grows to the viewport when the label is short, so the blank space
-        right of the label is part of the pressable and not dead scroll surface.
-        A label wider than the viewport still stretches the row and pans.
-      */}
-      <PressHighlight
-        accessibilityRole="button"
-        accessibilityLabel={`${command.label}：填入 ${command.insert}`}
-        onPress={handlePress}
-        style={[styles.menuItem, styles.menuItemFill]}
-      >
-        <View style={styles.menuItemRow}>
-          {command.source === "paseo" ? (
-            <Image source={PASEO_MARK} style={styles.menuItemMark} contentFit="contain" />
-          ) : (
-            <DshIcon size={16} />
-          )}
-          <Text style={styles.menuItemLabel}>{command.label}</Text>
+      <View style={styles.menuItemRow}>
+        <View style={styles.menuItemIconSlot}>
+          <CommandItemIcon icon={command.icon} ThemedProviderIcon={ThemedProviderIcon} />
         </View>
+        <Text numberOfLines={1} ellipsizeMode="tail" style={styles.menuItemLabel}>
+          {command.label}
+        </Text>
+      </View>
+    </PressHighlight>
+  );
+});
+
+const CommandListPage = memo(function CommandListPage({
+  items,
+  emptyText,
+  ThemedProviderIcon,
+  onSelect,
+  scrollHeight,
+  pageWidth,
+}: {
+  items: readonly PetSlashCommand[];
+  emptyText: string;
+  ThemedProviderIcon: SizedIconComponent;
+  onSelect: (command: PetSlashCommand) => void;
+  scrollHeight: number;
+  pageWidth?: number;
+}) {
+  const scrollStyle = useMemo(
+    () => inlineUnistylesStyle({ maxHeight: scrollHeight }),
+    [scrollHeight],
+  );
+  const pageStyle = useMemo(
+    () =>
+      pageWidth !== undefined && pageWidth > 0
+        ? inlineUnistylesStyle({ width: pageWidth })
+        : undefined,
+    [pageWidth],
+  );
+
+  return (
+    <View style={pageStyle}>
+      <ScrollView
+        style={scrollStyle}
+        contentContainerStyle={LIST_SCROLL_CONTENT_STYLE}
+        nestedScrollEnabled
+        showsVerticalScrollIndicator
+      >
+        {items.length === 0 ? (
+          <View style={styles.emptyState}>
+            <Text style={styles.emptyStateText}>{emptyText}</Text>
+          </View>
+        ) : (
+          items.map((command) => (
+            <CommandRow
+              key={command.id}
+              command={command}
+              ThemedProviderIcon={ThemedProviderIcon}
+              onSelect={onSelect}
+            />
+          ))
+        )}
+      </ScrollView>
+    </View>
+  );
+});
+
+const TabBar = memo(function TabBar({
+  activeTab,
+  onSelectTab,
+}: {
+  activeTab: PetSlashCommandTab;
+  onSelectTab: (tab: PetSlashCommandTab) => void;
+}) {
+  const handleSelectCommand = useCallback(() => onSelectTab("command"), [onSelectTab]);
+  const handleSelectSkill = useCallback(() => onSelectTab("skill"), [onSelectTab]);
+
+  return (
+    <View style={styles.tabBar} accessibilityRole="tablist">
+      <PressHighlight
+        accessibilityRole="tab"
+        accessibilityState={activeTab === "command" ? TAB_SELECTED_STATE : TAB_UNSELECTED_STATE}
+        accessibilityLabel="命令"
+        onPress={handleSelectCommand}
+        style={[styles.tabButton, activeTab === "command" && styles.tabButtonActive]}
+      >
+        <Text style={[styles.tabLabel, activeTab === "command" && styles.tabLabelActive]}>
+          命令
+        </Text>
       </PressHighlight>
-    </ScrollView>
+      <PressHighlight
+        accessibilityRole="tab"
+        accessibilityState={activeTab === "skill" ? TAB_SELECTED_STATE : TAB_UNSELECTED_STATE}
+        accessibilityLabel="技能"
+        onPress={handleSelectSkill}
+        style={[styles.tabButton, activeTab === "skill" && styles.tabButtonActive]}
+      >
+        <Text style={[styles.tabLabel, activeTab === "skill" && styles.tabLabelActive]}>技能</Text>
+      </PressHighlight>
+    </View>
   );
 });
 
 interface PetCommandMenuProps {
   readonly visible: boolean;
   readonly commands: readonly PetSlashCommand[];
+  readonly skills: readonly PetSlashCommand[];
+  readonly ProviderIcon: ProviderIconComponent;
   readonly onSelect: (command: PetSlashCommand) => void;
   readonly onClose: () => void;
   /** Bottom safe area, so the sheet clears the home indicator. */
@@ -92,11 +223,48 @@ interface PetCommandMenuProps {
 export function PetCommandMenu({
   visible,
   commands,
+  skills,
+  ProviderIcon,
   onSelect,
   onClose,
   bottomInset,
   windowHeight,
 }: PetCommandMenuProps) {
+  const hasSkills = skills.length > 0;
+  const [activeTab, setActiveTab] = useState<PetSlashCommandTab>("command");
+  const [pagerWidth, setPagerWidth] = useState(0);
+  const pagerRef = useRef<ScrollView | null>(null);
+  const prevPagerWidthRef = useRef(0);
+
+  // Every time the menu opens (or loses all skills), reset to the Commands tab.
+  useEffect(() => {
+    if (!visible) {
+      setActiveTab("command");
+      return;
+    }
+    setActiveTab("command");
+    pagerRef.current?.scrollTo({ x: 0, y: 0, animated: false });
+  }, [visible]);
+
+  useEffect(() => {
+    if (!hasSkills && activeTab !== "command") {
+      setActiveTab("command");
+    }
+  }, [activeTab, hasSkills]);
+
+  // Keep the horizontal pager aligned when screen rotation or window resize
+  // changes the sheet width while on the Skills page.
+  useEffect(() => {
+    if (pagerWidth === prevPagerWidthRef.current) return;
+    prevPagerWidthRef.current = pagerWidth;
+    if (!visible || !hasSkills || pagerWidth <= 0) return;
+    pagerRef.current?.scrollTo({
+      x: activeTab === "skill" ? pagerWidth : 0,
+      y: 0,
+      animated: false,
+    });
+  }, [activeTab, hasSkills, pagerWidth, visible]);
+
   // Android's back gesture must close the sheet, not leave the app. Returning true
   // consumes the press; subscribing only while visible keeps the handler from
   // swallowing back presses on every other screen.
@@ -110,21 +278,61 @@ export function PetCommandMenu({
   }, [visible, onClose]);
 
   const scrollHeight = useMemo(() => Math.min(windowHeight * 0.55, 420), [windowHeight]);
+  const ThemedProviderIcon = useMemo(() => getThemedProviderIcon(ProviderIcon), [ProviderIcon]);
 
-  // A stable mapper so the ScrollView's children do not change identity on every
-  // parent render. `key` goes on the element because `map` cannot supply it.
-  const renderRow = useCallback(
-    (command: PetSlashCommand) => (
-      <CommandRow key={command.name} command={command} onSelect={onSelect} />
-    ),
-    [onSelect],
+  const handlePagerLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextWidth = Math.round(event.nativeEvent.layout.width);
+    if (nextWidth > 0) {
+      setPagerWidth((current) => (current === nextWidth ? current : nextWidth));
+    }
+  }, []);
+
+  const handleSelectTab = useCallback(
+    (tab: PetSlashCommandTab) => {
+      setActiveTab(tab);
+      if (hasSkills && pagerWidth > 0) {
+        pagerRef.current?.scrollTo({
+          x: tab === "skill" ? pagerWidth : 0,
+          y: 0,
+          animated: true,
+        });
+      }
+    },
+    [hasSkills, pagerWidth],
   );
-  // Memoised so the sheet's own style objects keep their identity across renders.
+
+  const syncTabFromOffset = useCallback(
+    (offsetX: number) => {
+      if (pagerWidth <= 0) return;
+      const nextTab: PetSlashCommandTab = offsetX >= pagerWidth / 2 ? "skill" : "command";
+      setActiveTab((current) => (current === nextTab ? current : nextTab));
+    },
+    [pagerWidth],
+  );
+
+  const handlePagerMomentumScrollEnd = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      syncTabFromOffset(event.nativeEvent.contentOffset.x);
+    },
+    [syncTabFromOffset],
+  );
+
+  const handlePagerScrollEndDrag = useCallback(
+    (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const velocityX = event.nativeEvent.velocity?.x;
+      // When the drag ends without momentum (or on web where momentum events
+      // may not fire), settle the active tab indicator directly from offset.
+      if (velocityX === undefined || Math.abs(velocityX) < 0.05) {
+        syncTabFromOffset(event.nativeEvent.contentOffset.x);
+      }
+    },
+    [syncTabFromOffset],
+  );
+
   const backdropStyle = useMemo(
-    () => [styles.menuBackdrop, { paddingBottom: bottomInset + 12 }],
+    () => [styles.menuBackdrop, inlineUnistylesStyle({ paddingBottom: bottomInset + 12 })],
     [bottomInset],
   );
-  const scrollStyle = useMemo(() => ({ maxHeight: scrollHeight }), [scrollHeight]);
 
   if (!visible) return null;
 
@@ -142,21 +350,55 @@ export function PetCommandMenu({
         style={styles.menuDismiss}
       />
       <View style={styles.menuSheet}>
-        <Text style={styles.menuTitle}>桌宠命令（选中后填入输入框）</Text>
-        {/* The daemon can report a long command list, so the sheet scrolls inside a
-            capped height instead of growing past the screen top. */}
-        <ScrollView
-          style={scrollStyle}
-          contentContainerStyle={styles.menuScrollContent}
-          showsVerticalScrollIndicator
-        >
-          {commands.map(renderRow)}
-        </ScrollView>
+        <Text style={styles.menuTitle}>桌宠命令</Text>
+        {hasSkills ? <TabBar activeTab={activeTab} onSelectTab={handleSelectTab} /> : null}
+        <View style={styles.pagerViewport} onLayout={handlePagerLayout}>
+          {hasSkills && pagerWidth > 0 ? (
+            <ScrollView
+              ref={pagerRef}
+              horizontal
+              pagingEnabled
+              directionalLockEnabled
+              nestedScrollEnabled
+              bounces={false}
+              showsHorizontalScrollIndicator={false}
+              onMomentumScrollEnd={handlePagerMomentumScrollEnd}
+              onScrollEndDrag={handlePagerScrollEndDrag}
+            >
+              <CommandListPage
+                items={commands}
+                emptyText="当前会话暂无可用命令"
+                ThemedProviderIcon={ThemedProviderIcon}
+                onSelect={onSelect}
+                scrollHeight={scrollHeight}
+                pageWidth={pagerWidth}
+              />
+              <CommandListPage
+                items={skills}
+                emptyText="当前会话暂无可用技能"
+                ThemedProviderIcon={ThemedProviderIcon}
+                onSelect={onSelect}
+                scrollHeight={scrollHeight}
+                pageWidth={pagerWidth}
+              />
+            </ScrollView>
+          ) : (
+            <CommandListPage
+              items={activeTab === "skill" && hasSkills ? skills : commands}
+              emptyText={
+                activeTab === "skill" && hasSkills ? "当前会话暂无可用技能" : "当前会话暂无可用命令"
+              }
+              ThemedProviderIcon={ThemedProviderIcon}
+              onSelect={onSelect}
+              scrollHeight={scrollHeight}
+            />
+          )}
+        </View>
         <PressHighlight
           accessibilityRole="button"
           accessibilityLabel="关闭命令菜单"
           onPress={onClose}
-          style={styles.menuItem}
+          style={styles.menuCancelButton}
         >
           <Text style={styles.menuCancelLabel}>取消</Text>
         </PressHighlight>
@@ -193,39 +435,83 @@ const styles = ThemedStyleSheet.create((theme) => ({
   },
   menuTitle: {
     paddingHorizontal: 16,
-    paddingVertical: 8,
+    paddingTop: 6,
+    paddingBottom: 8,
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.sm,
   },
-  menuScrollContent: {
-    paddingBottom: 4,
+  tabBar: {
+    flexDirection: "row",
+    marginHorizontal: 12,
+    marginBottom: 6,
+    padding: 3,
+    borderRadius: 10,
+    backgroundColor: theme.colors.surface2,
+    gap: 4,
+  },
+  tabButton: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  tabButtonActive: {
+    backgroundColor: theme.colors.surfaceSegmentThumb,
+  },
+  tabLabel: {
+    color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.sm,
+    fontWeight: "500",
+  },
+  tabLabelActive: {
+    color: theme.colors.foreground,
+    fontWeight: "600",
+  },
+  pagerViewport: {
+    overflow: "hidden",
   },
   menuItem: {
     paddingHorizontal: 16,
-    paddingVertical: 12,
+    paddingVertical: 11,
   },
   menuItemRow: {
     flexDirection: "row",
-    alignItems: "flex-start",
-    gap: 8,
+    alignItems: "center",
+    gap: 10,
+  },
+  menuItemIconSlot: {
+    width: 18,
+    height: 18,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
   },
   menuItemMark: {
     width: 16,
     height: 16,
-    marginTop: 2,
-  },
-  menuItemScroll: {
-    flexGrow: 0,
-  },
-  // Fills the row, so the blank space right of a short label belongs to the
-  // pressable. A long label keeps its own width and still overflows to pan.
-  menuItemFill: {
-    flexGrow: 1,
   },
   menuItemLabel: {
-    flexShrink: 0,
+    flex: 1,
+    minWidth: 0,
     color: theme.colors.foreground,
     fontSize: theme.fontSize.content,
+  },
+  emptyState: {
+    paddingHorizontal: 16,
+    paddingVertical: 20,
+    alignItems: "center",
+  },
+  emptyStateText: {
+    color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.sm,
+    textAlign: "center",
+  },
+  menuCancelButton: {
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: theme.colors.border,
   },
   menuCancelLabel: {
     textAlign: "center",
