@@ -33,97 +33,99 @@
  * @module paseo/pets/pose-map
  */
 
+import { CROSSPET_DEEPSEEK_ASSETS } from "./crosspet-assets";
+
 /**
  * Every standee the renderer can draw, keyed by the name the mapping tables use.
  *
- * 79 of these are the upstream `state-*` standees. The three `*-peek` entries are
- * a second pose family: the whale is cropped by a wall or a ledge *inside* the
- * 512px frame, so pushing her cell past a screen edge reads as half-hidden
- * instead of clipped. `PEEK_POSES` below pairs each of them with its edge.
+ * The 79 logical state poses plus 3 peek aliases now map directly onto CrossPet
+ * DeepSeek's 384x384 standees (the default character), keeping `PoseName` and
+ * existing state-machine / peek geometry callers intact with zero legacy
+ * `whale-musume` asset requires.
  */
 export const POSE_ASSETS = {
-  abstract: require("../../assets/pets/whale-musume/dsh-whale-state-abstract.webp"),
-  achievement: require("../../assets/pets/whale-musume/dsh-whale-state-achievement.webp"),
-  afk: require("../../assets/pets/whale-musume/dsh-whale-state-afk.webp"),
-  angry: require("../../assets/pets/whale-musume/dsh-whale-state-angry.webp"),
-  blush: require("../../assets/pets/whale-musume/dsh-whale-state-blush.webp"),
-  bold: require("../../assets/pets/whale-musume/dsh-whale-state-bold.webp"),
-  celebrate: require("../../assets/pets/whale-musume/dsh-whale-state-celebrate.webp"),
-  "cool-shades": require("../../assets/pets/whale-musume/dsh-whale-state-cool-shades.webp"),
-  curious: require("../../assets/pets/whale-musume/dsh-whale-state-curious.webp"),
-  "daily-coffee": require("../../assets/pets/whale-musume/dsh-whale-state-daily-coffee.webp"),
-  "daily-cooking": require("../../assets/pets/whale-musume/dsh-whale-state-daily-cooking.webp"),
-  "daily-done": require("../../assets/pets/whale-musume/dsh-whale-state-daily-done.webp"),
-  "daily-eat": require("../../assets/pets/whale-musume/dsh-whale-state-daily-eat.webp"),
-  "daily-fishing": require("../../assets/pets/whale-musume/dsh-whale-state-daily-fishing.webp"),
-  "daily-gaming": require("../../assets/pets/whale-musume/dsh-whale-state-daily-gaming.webp"),
-  "daily-melt": require("../../assets/pets/whale-musume/dsh-whale-state-daily-melt.webp"),
-  "daily-painting": require("../../assets/pets/whale-musume/dsh-whale-state-daily-painting.webp"),
-  "daily-pajama": require("../../assets/pets/whale-musume/dsh-whale-state-daily-pajama.webp"),
-  "daily-picnic": require("../../assets/pets/whale-musume/dsh-whale-state-daily-picnic.webp"),
-  "daily-shower": require("../../assets/pets/whale-musume/dsh-whale-state-daily-shower.webp"),
-  "daily-stretch": require("../../assets/pets/whale-musume/dsh-whale-state-daily-stretch.webp"),
-  eat: require("../../assets/pets/whale-musume/dsh-whale-state-eat.webp"),
-  failure: require("../../assets/pets/whale-musume/dsh-whale-state-failure.webp"),
-  "game-cheat": require("../../assets/pets/whale-musume/dsh-whale-state-game-cheat.webp"),
-  "game-happy": require("../../assets/pets/whale-musume/dsh-whale-state-game-happy.webp"),
-  "game-lose": require("../../assets/pets/whale-musume/dsh-whale-state-game-lose.webp"),
-  "game-think": require("../../assets/pets/whale-musume/dsh-whale-state-game-think.webp"),
-  "game-win": require("../../assets/pets/whale-musume/dsh-whale-state-game-win.webp"),
-  greet: require("../../assets/pets/whale-musume/dsh-whale-state-greet.webp"),
-  "idle-cute": require("../../assets/pets/whale-musume/dsh-whale-state-idle-cute.webp"),
-  levelup: require("../../assets/pets/whale-musume/dsh-whale-state-levelup.webp"),
-  "meme-broke": require("../../assets/pets/whale-musume/dsh-whale-state-meme-broke.webp"),
-  "meme-cry": require("../../assets/pets/whale-musume/dsh-whale-state-meme-cry.webp"),
-  "meme-doge": require("../../assets/pets/whale-musume/dsh-whale-state-meme-doge.webp"),
-  "meme-doubt": require("../../assets/pets/whale-musume/dsh-whale-state-meme-doubt.webp"),
-  "meme-heart": require("../../assets/pets/whale-musume/dsh-whale-state-meme-heart.webp"),
-  "meme-kyun": require("../../assets/pets/whale-musume/dsh-whale-state-meme-kyun.webp"),
-  "meme-music": require("../../assets/pets/whale-musume/dsh-whale-state-meme-music.webp"),
-  "meme-no": require("../../assets/pets/whale-musume/dsh-whale-state-meme-no.webp"),
-  "meme-ojisan": require("../../assets/pets/whale-musume/dsh-whale-state-meme-ojisan.webp"),
-  "meme-omg": require("../../assets/pets/whale-musume/dsh-whale-state-meme-omg.webp"),
-  "meme-peace": require("../../assets/pets/whale-musume/dsh-whale-state-meme-peace.webp"),
-  "meme-shock": require("../../assets/pets/whale-musume/dsh-whale-state-meme-shock.webp"),
-  "meme-sike": require("../../assets/pets/whale-musume/dsh-whale-state-meme-sike.webp"),
-  "meme-smile-pain": require("../../assets/pets/whale-musume/dsh-whale-state-meme-smile-pain.webp"),
-  "meme-smug": require("../../assets/pets/whale-musume/dsh-whale-state-meme-smug.webp"),
-  "meme-wakuwaku": require("../../assets/pets/whale-musume/dsh-whale-state-meme-wakuwaku.webp"),
-  "meme-worship": require("../../assets/pets/whale-musume/dsh-whale-state-meme-worship.webp"),
-  "meme-yes": require("../../assets/pets/whale-musume/dsh-whale-state-meme-yes.webp"),
-  night: require("../../assets/pets/whale-musume/dsh-whale-state-night.webp"),
-  "pick-up": require("../../assets/pets/whale-musume/dsh-whale-state-pick-up.webp"),
-  "react-belly": require("../../assets/pets/whale-musume/dsh-whale-state-react-belly.webp"),
-  "react-head": require("../../assets/pets/whale-musume/dsh-whale-state-react-head.webp"),
-  "react-tail": require("../../assets/pets/whale-musume/dsh-whale-state-react-tail.webp"),
-  running: require("../../assets/pets/whale-musume/dsh-whale-state-running.webp"),
-  sleep: require("../../assets/pets/whale-musume/dsh-whale-state-sleep.webp"),
-  star: require("../../assets/pets/whale-musume/dsh-whale-state-star.webp"),
-  success: require("../../assets/pets/whale-musume/dsh-whale-state-success.webp"),
-  sweep: require("../../assets/pets/whale-musume/dsh-whale-state-sweep.webp"),
-  "tail-swing": require("../../assets/pets/whale-musume/dsh-whale-state-tail-swing.webp"),
-  teasing: require("../../assets/pets/whale-musume/dsh-whale-state-teasing.webp"),
-  thinking: require("../../assets/pets/whale-musume/dsh-whale-state-thinking.webp"),
-  tool: require("../../assets/pets/whale-musume/dsh-whale-state-tool.webp"),
-  valentine: require("../../assets/pets/whale-musume/dsh-whale-state-valentine.webp"),
-  waiting: require("../../assets/pets/whale-musume/dsh-whale-state-waiting.webp"),
-  wink: require("../../assets/pets/whale-musume/dsh-whale-state-wink.webp"),
-  "work-boss": require("../../assets/pets/whale-musume/dsh-whale-state-work-boss.webp"),
-  "work-celebrate": require("../../assets/pets/whale-musume/dsh-whale-state-work-celebrate.webp"),
-  "work-deadline": require("../../assets/pets/whale-musume/dsh-whale-state-work-deadline.webp"),
-  "work-debug": require("../../assets/pets/whale-musume/dsh-whale-state-work-debug.webp"),
-  "work-deploy": require("../../assets/pets/whale-musume/dsh-whale-state-work-deploy.webp"),
-  "work-idea": require("../../assets/pets/whale-musume/dsh-whale-state-work-idea.webp"),
-  "work-meeting": require("../../assets/pets/whale-musume/dsh-whale-state-work-meeting.webp"),
-  "work-pat": require("../../assets/pets/whale-musume/dsh-whale-state-work-pat.webp"),
-  "work-ram": require("../../assets/pets/whale-musume/dsh-whale-state-work-ram.webp"),
-  "work-review": require("../../assets/pets/whale-musume/dsh-whale-state-work-review.webp"),
-  "work-slack": require("../../assets/pets/whale-musume/dsh-whale-state-work-slack.webp"),
-  "work-slack-phone": require("../../assets/pets/whale-musume/dsh-whale-state-work-slack-phone.webp"),
-  "work-sleep": require("../../assets/pets/whale-musume/dsh-whale-state-work-sleep.webp"),
-  "home-peek": require("../../assets/pets/whale-musume/dsh-whale-home-peek.webp"),
-  "workbench-peek": require("../../assets/pets/whale-musume/dsh-whale-workbench-peek.webp"),
-  "settings-peek": require("../../assets/pets/whale-musume/dsh-whale-settings-peek.webp"),
+  abstract: CROSSPET_DEEPSEEK_ASSETS.dizzy,
+  achievement: CROSSPET_DEEPSEEK_ASSETS.proud,
+  afk: CROSSPET_DEEPSEEK_ASSETS["idle-2"],
+  angry: CROSSPET_DEEPSEEK_ASSETS.annoyed,
+  blush: CROSSPET_DEEPSEEK_ASSETS.coaxed,
+  bold: CROSSPET_DEEPSEEK_ASSETS.redhot,
+  celebrate: CROSSPET_DEEPSEEK_ASSETS.happy,
+  "cool-shades": CROSSPET_DEEPSEEK_ASSETS.proud,
+  curious: CROSSPET_DEEPSEEK_ASSETS.listening,
+  "daily-coffee": CROSSPET_DEEPSEEK_ASSETS.drink,
+  "daily-cooking": CROSSPET_DEEPSEEK_ASSETS.eat,
+  "daily-done": CROSSPET_DEEPSEEK_ASSETS.forgiven,
+  "daily-eat": CROSSPET_DEEPSEEK_ASSETS.feast,
+  "daily-fishing": CROSSPET_DEEPSEEK_ASSETS.swim,
+  "daily-gaming": CROSSPET_DEEPSEEK_ASSETS.slack,
+  "daily-melt": CROSSPET_DEEPSEEK_ASSETS.tired,
+  "daily-painting": CROSSPET_DEEPSEEK_ASSETS.drawing,
+  "daily-pajama": CROSSPET_DEEPSEEK_ASSETS.yawn,
+  "daily-picnic": CROSSPET_DEEPSEEK_ASSETS.greet_afternoon,
+  "daily-shower": CROSSPET_DEEPSEEK_ASSETS.swim,
+  "daily-stretch": CROSSPET_DEEPSEEK_ASSETS.stretch,
+  eat: CROSSPET_DEEPSEEK_ASSETS.eat,
+  failure: CROSSPET_DEEPSEEK_ASSETS.oops,
+  "game-cheat": CROSSPET_DEEPSEEK_ASSETS.searching,
+  "game-happy": CROSSPET_DEEPSEEK_ASSETS.happy,
+  "game-lose": CROSSPET_DEEPSEEK_ASSETS.sulk,
+  "game-think": CROSSPET_DEEPSEEK_ASSETS.deepthink,
+  "game-win": CROSSPET_DEEPSEEK_ASSETS.proud,
+  greet: CROSSPET_DEEPSEEK_ASSETS.greet_morning,
+  "idle-cute": CROSSPET_DEEPSEEK_ASSETS.idle,
+  levelup: CROSSPET_DEEPSEEK_ASSETS.update,
+  "meme-broke": CROSSPET_DEEPSEEK_ASSETS.sulk,
+  "meme-cry": CROSSPET_DEEPSEEK_ASSETS.pout,
+  "meme-doge": CROSSPET_DEEPSEEK_ASSETS["idle-3"],
+  "meme-doubt": CROSSPET_DEEPSEEK_ASSETS.asking,
+  "meme-heart": CROSSPET_DEEPSEEK_ASSETS.coaxed,
+  "meme-kyun": CROSSPET_DEEPSEEK_ASSETS.forgiven,
+  "meme-music": CROSSPET_DEEPSEEK_ASSETS.hum,
+  "meme-no": CROSSPET_DEEPSEEK_ASSETS.puffed,
+  "meme-ojisan": CROSSPET_DEEPSEEK_ASSETS.bye,
+  "meme-omg": CROSSPET_DEEPSEEK_ASSETS.surprised,
+  "meme-peace": CROSSPET_DEEPSEEK_ASSETS.greet_noon,
+  "meme-shock": CROSSPET_DEEPSEEK_ASSETS.surprised,
+  "meme-sike": CROSSPET_DEEPSEEK_ASSETS.puffed,
+  "meme-smile-pain": CROSSPET_DEEPSEEK_ASSETS.tired,
+  "meme-smug": CROSSPET_DEEPSEEK_ASSETS.proud,
+  "meme-wakuwaku": CROSSPET_DEEPSEEK_ASSETS.roll_call,
+  "meme-worship": CROSSPET_DEEPSEEK_ASSETS.greet_dawn,
+  "meme-yes": CROSSPET_DEEPSEEK_ASSETS.happy,
+  night: CROSSPET_DEEPSEEK_ASSETS.greet_night,
+  "pick-up": CROSSPET_DEEPSEEK_ASSETS.surprised,
+  "react-belly": CROSSPET_DEEPSEEK_ASSETS.coaxed,
+  "react-head": CROSSPET_DEEPSEEK_ASSETS.pat,
+  "react-tail": CROSSPET_DEEPSEEK_ASSETS.forgiven,
+  running: CROSSPET_DEEPSEEK_ASSETS.running,
+  sleep: CROSSPET_DEEPSEEK_ASSETS.sleeping,
+  star: CROSSPET_DEEPSEEK_ASSETS.greet_evening,
+  success: CROSSPET_DEEPSEEK_ASSETS.happy,
+  sweep: CROSSPET_DEEPSEEK_ASSETS.compact,
+  "tail-swing": CROSSPET_DEEPSEEK_ASSETS["idle-blink"],
+  teasing: CROSSPET_DEEPSEEK_ASSETS.pout,
+  thinking: CROSSPET_DEEPSEEK_ASSETS.deepthink,
+  tool: CROSSPET_DEEPSEEK_ASSETS.running,
+  valentine: CROSSPET_DEEPSEEK_ASSETS.coaxed,
+  waiting: CROSSPET_DEEPSEEK_ASSETS.asking,
+  wink: CROSSPET_DEEPSEEK_ASSETS["idle-blink"],
+  "work-boss": CROSSPET_DEEPSEEK_ASSETS.delegating,
+  "work-celebrate": CROSSPET_DEEPSEEK_ASSETS.proud,
+  "work-deadline": CROSSPET_DEEPSEEK_ASSETS.swamped_right,
+  "work-debug": CROSSPET_DEEPSEEK_ASSETS.redhot,
+  "work-deploy": CROSSPET_DEEPSEEK_ASSETS.update,
+  "work-idea": CROSSPET_DEEPSEEK_ASSETS.searching,
+  "work-meeting": CROSSPET_DEEPSEEK_ASSETS.writing,
+  "work-pat": CROSSPET_DEEPSEEK_ASSETS.pat,
+  "work-ram": CROSSPET_DEEPSEEK_ASSETS.compact,
+  "work-review": CROSSPET_DEEPSEEK_ASSETS.reading,
+  "work-slack": CROSSPET_DEEPSEEK_ASSETS.slack,
+  "work-slack-phone": CROSSPET_DEEPSEEK_ASSETS.busy_right,
+  "work-sleep": CROSSPET_DEEPSEEK_ASSETS.yawn,
+  "home-peek": CROSSPET_DEEPSEEK_ASSETS.idle,
+  "workbench-peek": CROSSPET_DEEPSEEK_ASSETS.edge_right,
+  "settings-peek": CROSSPET_DEEPSEEK_ASSETS.edge_left,
 } as const;
 
 export type PoseName = keyof typeof POSE_ASSETS;
@@ -420,9 +422,10 @@ export function resolvePeekEdge(
     readonly maxY: number;
   },
   threshold: number,
+  allowBottom = true,
 ): PeekEdge | null {
   "worklet";
-  if (Math.abs(position.y - bounds.maxY) <= threshold) return "bottom";
+  if (allowBottom && Math.abs(position.y - bounds.maxY) <= threshold) return "bottom";
   if (Math.abs(position.x - bounds.minX) <= threshold) return "left";
   if (Math.abs(position.x - bounds.maxX) <= threshold) return "right";
   return null;
@@ -449,11 +452,12 @@ export function resolveDropEdge(
     readonly maxY: number;
   },
   threshold: number,
+  allowBottom = true,
 ): PeekEdge | null {
   "worklet";
   const x = Math.min(Math.max(bounds.minX, position.x), bounds.maxX);
   const y = Math.min(Math.max(bounds.minY, position.y), bounds.maxY);
-  return resolvePeekEdge({ x, y }, bounds, threshold);
+  return resolvePeekEdge({ x, y }, bounds, threshold, allowBottom);
 }
 
 /**
@@ -482,16 +486,20 @@ export function resolveDragDropEdge(input: {
     readonly maxY: number;
   };
   readonly threshold: number;
+  readonly allowBottom?: boolean;
 }): PeekEdge | null {
   "worklet";
   const { startedOn, translationX, translationY, position, bounds, threshold } = input;
-  if (startedOn === null) return resolveDropEdge(position, bounds, threshold);
+  const allowBottom = input.allowBottom ?? true;
+  if (startedOn === null) return resolveDropEdge(position, bounds, threshold, allowBottom);
   // Away from the edge is +x on the left, -x on the right, -y on the bottom.
   let pulled = 0;
   if (startedOn === "left") pulled = translationX;
   else if (startedOn === "right") pulled = -translationX;
   else pulled = -translationY;
-  return pulled >= threshold ? null : startedOn;
+  if (pulled >= threshold) return null;
+  if (startedOn === "bottom" && !allowBottom) return null;
+  return startedOn;
 }
 
 /** Whether `value` is one of the edges this module knows about. */

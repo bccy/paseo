@@ -337,6 +337,43 @@ describe("resolveSettledDropEdge", () => {
       "right",
     );
   });
+
+  it("never snaps to the bottom edge when allowBottom is false, while still snapping to sides", () => {
+    expect(
+      resolveSettledDropEdge({
+        ...base,
+        startedOn: null,
+        position: { x: 150, y: bounds.maxY },
+        allowBottom: false,
+      }),
+    ).toBeNull();
+    expect(
+      resolveSettledDropEdge({
+        ...base,
+        startedOn: null,
+        position: { x: 150, y: 560 },
+        velocityY: 1200,
+        allowBottom: false,
+      }),
+    ).toBeNull();
+    expect(
+      resolveSettledDropEdge({
+        ...base,
+        startedOn: null,
+        position: { x: bounds.minX, y: bounds.maxY },
+        allowBottom: false,
+      }),
+    ).toBe("left");
+    expect(
+      resolveSettledDropEdge({
+        ...base,
+        startedOn: null,
+        position: { x: 150, y: 400 },
+        velocityX: 2500,
+        allowBottom: false,
+      }),
+    ).toBe("right");
+  });
 });
 
 describe("projectReleasePoint", () => {

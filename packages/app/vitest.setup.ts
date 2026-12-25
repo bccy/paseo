@@ -7,14 +7,18 @@ const globalWithTestShims = globalThis as typeof globalThis & Record<string, unk
 globalWithTestShims.__DEV__ = false;
 
 /**
- * `pose-map.ts` builds the pet standee table with `require("...webp")`.
- * Vite's `assetsInclude` only covers static ESM imports: a CJS `require` inside
- * an SSR-transformed module goes through Node's own loader, which parses the
- * image bytes as JavaScript and throws "Invalid or unexpected token". Teach the
- * worker's loader the extension so anything importing that table can be tested.
- * The module only needs a truthy, distinguishable value per pose.
+ * `pose-map.ts` and `crosspet-assets.ts` build pet standee/sound tables with
+ * `require("...webp")` and `require("...wav")`. Vite's `assetsInclude` only
+ * covers static ESM imports: a CJS `require` inside an SSR-transformed module
+ * goes through Node's own loader, which parses the binary bytes as JavaScript
+ * and throws "Invalid or unexpected token". Teach the worker's loader both
+ * extensions so anything importing those tables can be tested. Each module
+ * only needs a truthy, distinguishable value per asset.
  */
 require.extensions[".webp"] = (module: { exports: unknown }, filename: string) => {
+  module.exports = filename;
+};
+require.extensions[".wav"] = (module: { exports: unknown }, filename: string) => {
   module.exports = filename;
 };
 

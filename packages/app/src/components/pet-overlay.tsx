@@ -24,9 +24,10 @@
  *     celebration standee, and every 3-5 minutes a daily-* / meme-* standee is
  *     picked at random.
  *
- * The standees are the upstream 512x512 WebP assets (`assets/pets/whale-musume`,
- * MIT — see the LICENSE beside them). They are drawn small on purpose; the
- * upstream page shows them at 200 CSS px, which is too large for a phone.
+ * The standees are the normalized 384x384 CrossPet WebP assets
+ * (`assets/pets/crosspet`, see `LICENSE` beside them) covering DeepSeek, Claude,
+ * GPT, and Gemini. They are drawn small on purpose; the upstream page shows
+ * larger sprites that do not fit a phone.
  *
  * Motion is a port of the upstream CSS keyframes, but the *soft* set that
  * actually wins the cascade there: breathe -4px / 3.4s, sway 0 -> 1.2deg / 6s,
@@ -85,7 +86,6 @@ import {
   KEYWORD_POSE_WINDOW_MS,
   KEYWORD_POSES,
   PAT_HOLD_MS,
-  PEEK_POSES,
   PICK_UP_HOLD_MS,
   PICK_UP_POSE,
   POSE_ASSETS,
@@ -94,7 +94,6 @@ import {
   clampToBounds,
   isIdleSeriesPose,
   parseStoredPosition,
-  BOTTOM_PEEK_SCALE,
   peekShift,
   peekReleaseThreshold,
   peekSnapThreshold,
@@ -103,6 +102,8 @@ import {
   nextPatPose,
   resolveOverlayPose,
   resolveToolPose,
+  settleCancelledDrag,
+  snapToPeekEdge,
   WORKING_PAT_POSE,
   type PeekEdge,
   type PoseName,
@@ -111,15 +112,19 @@ import {
 import {
   foldDragOffsets,
   projectReleasePoint,
-  resolveBottomPeekXRange,
   resolveKeyboardOffset,
   resolvePetLayerLift,
-  resolvePetSpriteScale,
-  resolveCancelledDropResting,
   resolveRestBounds,
   resolveSettledDropEdge,
-  snapPetToPeekEdge,
 } from "../pets/ledge";
+import {
+  resolveCharacterStandee,
+  resolveCrosspetWorkAction,
+  resolveEffectivePeekEdge,
+  resolvePetCharacter,
+  type PetActionStandee,
+} from "../pets/pet-character";
+import { playPetSound } from "../pets/pet-sounds";
 import { insertLatestPhotoIntoDraft } from "../pets/pet-latest-photo";
 import {
   executePetSlashCommand,
@@ -210,12 +215,6 @@ const SETTLE_SPRING = { damping: 27, stiffness: 180 } as const;
  */
 const RELEASE_VELOCITY_SCALE = 0.35;
 /**
- * Duration of the non-spring transitions that belong to the same settle: the peek
- * weight (scale + idle damping) and the keyboard top clamp. Long enough to read as
- * motion, short enough not to lag the finger.
- */
-const SETTLE_MS = 220;
-/**
  * How far ahead a release is projected, in milliseconds.
  *
  * `Gesture.Pan` reports velocity in points per second, so a release glides
@@ -263,11 +262,22 @@ const IDLE_FALLBACK_TICK_MS = 60_000;
 const CORE_SUCCESS_WINDOW_MS = 2_100;
 const CORE_CURIOUS_WINDOW_MS = 6_100;
 const CORE_AFK_WINDOW_MS = 180_050;
+/** CrossPet rich reaction thresholds and hold durations. */
+const BIG_TASK_TOOL_THRESHOLD = 8;
+const PROUD_HOLD_MS = 3_000;
+const HAPPY_HOLD_MS = 2_500;
+const OOPS_HOLD_MS = 2_500;
+const RAPID_PAT_WINDOW_MS = 1_500;
+const RAPID_PAT_THRESHOLD = 5;
+const PUFFED_HOLD_MS = 2_000;
 
 function computeNextPoseDelayMs(params: {
   now: number;
   pat: { until: number } | null;
+  puffedReaction: { until: number } | null;
   dragUntil: number;
+  oopsUntil: number;
+  completionAction: { until: number } | null;
   successAt: number;
   curiousAt: number;
   recentToolAt: number;
@@ -281,7 +291,12 @@ function computeNextPoseDelayMs(params: {
   nextLocalHour.setMinutes(60, 0, 0);
   const deadlines = [
     params.pat !== null ? params.pat.until + 16 : Number.POSITIVE_INFINITY,
+    params.puffedReaction !== null ? params.puffedReaction.until + 16 : Number.POSITIVE_INFINITY,
     params.dragUntil + 16,
+    params.oopsUntil > 0 ? params.oopsUntil + 16 : Number.POSITIVE_INFINITY,
+    params.completionAction !== null
+      ? params.completionAction.until + 16
+      : Number.POSITIVE_INFINITY,
     params.successAt > 0 ? params.successAt + CORE_SUCCESS_WINDOW_MS : Number.POSITIVE_INFINITY,
     params.curiousAt > 0 ? params.curiousAt + CORE_CURIOUS_WINDOW_MS : Number.POSITIVE_INFINITY,
     params.recentToolAt > 0
@@ -308,6 +323,30 @@ function computeNextPoseDelayMs(params: {
     }
   }
   return Math.max(50, Math.ceil(nextDelay));
+}
+
+function resolvePetActionOverride(params: {
+  now: number;
+  dragging: boolean;
+  puffedReaction: { action: "puffed" | "coaxed"; until: number } | null;
+  pat: { until: number } | null;
+  workAction: PetActionStandee | null;
+  oopsUntil: number;
+  completionAction: { action: "proud" | "happy"; until: number } | null;
+}): PetActionStandee | null {
+  if (params.dragging) return "surprised";
+  if (params.puffedReaction !== null && params.now < params.puffedReaction.until) {
+    return params.puffedReaction.action;
+  }
+  if (params.pat !== null && params.now < params.pat.until) {
+    return null;
+  }
+  if (params.workAction !== null) return params.workAction;
+  if (params.now < params.oopsUntil) return "oops";
+  if (params.completionAction !== null && params.now < params.completionAction.until) {
+    return params.completionAction.action;
+  }
+  return null;
 }
 
 /**
@@ -489,7 +528,72 @@ function usePetCommandMenuController(input: {
     [onCloseMenu, toast],
   );
 
-  return { sections, ProviderIcon, selectSlashCommand };
+  return { sections, ProviderIcon, activeProvider, selectSlashCommand };
+}
+
+/**
+ * One-shot Reanimated micro-motions for taps, big-task celebrations, and error
+ * nudges. Nothing runs between events, so idle battery cost is zero.
+ */
+function usePetMicroMotions() {
+  const hop = useSharedValue(0);
+  const shakeX = useSharedValue(0);
+  const celebrateScale = useSharedValue(1);
+
+  const playHop = useCallback(() => {
+    hop.value = 0;
+    hop.value = withSequence(
+      withTiming(1, { duration: 220, easing: Easing.out(Easing.quad) }),
+      withTiming(0, { duration: 380, easing: Easing.in(Easing.quad) }),
+    );
+  }, [hop]);
+
+  const playCelebrateHop = useCallback(() => {
+    hop.value = 0;
+    hop.value = withSequence(
+      withTiming(1.15, { duration: 180, easing: Easing.out(Easing.quad) }),
+      withTiming(0, { duration: 220, easing: Easing.in(Easing.quad) }),
+      withTiming(0.85, { duration: 160, easing: Easing.out(Easing.quad) }),
+      withTiming(0, { duration: 240, easing: Easing.in(Easing.quad) }),
+    );
+    celebrateScale.value = 1;
+    celebrateScale.value = withSequence(
+      withTiming(1.12, { duration: 180, easing: Easing.out(Easing.quad) }),
+      withTiming(0.97, { duration: 180, easing: Easing.inOut(Easing.quad) }),
+      withTiming(1, { duration: 200, easing: Easing.out(Easing.quad) }),
+    );
+  }, [celebrateScale, hop]);
+
+  const playErrorShake = useCallback(() => {
+    shakeX.value = 0;
+    shakeX.value = withSequence(
+      withTiming(-5, { duration: 55 }),
+      withTiming(5, { duration: 85 }),
+      withTiming(-5, { duration: 85 }),
+      withTiming(5, { duration: 85 }),
+      withTiming(0, { duration: 60 }),
+    );
+  }, [shakeX]);
+
+  const playPatShake = useCallback(() => {
+    shakeX.value = 0;
+    shakeX.value = withSequence(
+      withTiming(-4, { duration: 60 }),
+      withTiming(4, { duration: 90 }),
+      withTiming(-3, { duration: 80 }),
+      withTiming(0, { duration: 70 }),
+    );
+  }, [shakeX]);
+
+  return {
+    hop,
+    shakeX,
+    celebrateScale,
+    playHop,
+    playCelebrateHop,
+    playErrorShake,
+    playPatShake,
+  };
 }
 
 function PetOverlayContent() {
@@ -497,7 +601,70 @@ function PetOverlayContent() {
   const { top: topInset, bottom: bottomInset } = useSafeAreaInsets();
   const toast = useToast();
   const appVisible = useAppVisible();
-  const [peekEdge, setPeekEdge] = useState<PeekEdge | null>(() => cachedPetPosition?.edge ?? null);
+  const appVisibleRef = useRef(appVisible);
+  appVisibleRef.current = appVisible;
+
+  // The composer that owns the visible input box reports its ledge; the pet layer
+  // reproduces that composer's own keyboard translation so every coordinate here
+  // lives in the keyboard-closed frame.
+  const ledgeClaim = usePetLedgeStore(selectPetLedgeClaim);
+  const ledge = ledgeClaim?.ledge ?? null;
+  const petTranslation = useMemo(
+    () => ledgeClaim?.translation ?? { enabled: false, bottomClearance: 0 },
+    [ledgeClaim],
+  );
+  const petTranslationShared = useSharedValue(petTranslation);
+  useEffect(() => {
+    petTranslationShared.value = petTranslation;
+  }, [petTranslation, petTranslationShared]);
+
+  const bounds = useMemo(
+    () =>
+      resolveRestBounds({
+        width,
+        height,
+        size: PET_SIZE,
+        edgeMargin: EDGE_MARGIN,
+        topInset,
+        bottomInset,
+        ledge,
+      }),
+    [width, height, topInset, bottomInset, ledge],
+  );
+  const { minX, maxX, minY, maxY } = bounds;
+
+  // Synchronously resolve the initial placement from module cache (or default
+  // corner) so remounting after hidden routes or theme switches never flashes at
+  // `(0, 0)` on the first frame. Legacy `"bottom"` records migrate to the closer
+  // side edge because CrossPet characters only ship left/right edge art.
+  const initialPlacement = useMemo(() => {
+    if (cachedPetPosition !== null) {
+      const stored = cachedPetPosition;
+      const edge = resolveEffectivePeekEdge({ storedEdge: stored.edge, x: stored.x, bounds });
+      const resting = snapToPeekEdge(edge, clampToBounds(stored, bounds), bounds);
+      const shift = peekShift(edge, PET_SIZE, EDGE_MARGIN);
+      return {
+        x: resting.x,
+        y: resting.y,
+        shiftX: shift.x,
+        shiftY: shift.y,
+        edge,
+        chosen: { x: stored.x, y: stored.y } as { x: number; y: number } | null,
+      };
+    }
+    return {
+      x: Math.min(Math.max(minX, maxX), maxX),
+      y: Math.min(Math.max(minY, Math.min(height * 0.62, maxY)), maxY),
+      shiftX: 0,
+      shiftY: 0,
+      edge: null as PeekEdge | null,
+      chosen: null as { x: number; y: number } | null,
+    };
+    // Initial snapshot for `useSharedValue` on mount only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const [peekEdge, setPeekEdge] = useState<PeekEdge | null>(() => initialPlacement.edge);
   const isPeeked = peekEdge !== null;
 
   // The active conversation's running/recent tool call, user message, thought
@@ -519,6 +686,7 @@ function PetOverlayContent() {
     const initial = (stateRef.current as MachineSnapshot).pose;
     return initial !== null && initial in POSE_ASSETS ? (initial as PoseName) : "idle-cute";
   });
+  const [actionOverride, setActionOverride] = useState<PetActionStandee | null>(null);
 
   // ---- todo progress -------------------------------------------------------
   // No progress bar is drawn; the only thing the task list still drives is the
@@ -572,6 +740,7 @@ function PetOverlayContent() {
   const {
     sections: slashCommandSections,
     ProviderIcon,
+    activeProvider,
     selectSlashCommand,
   } = usePetCommandMenuController({
     serverId: chatSelection?.serverId ?? "",
@@ -582,6 +751,13 @@ function PetOverlayContent() {
     menuVisible: commandMenuVisible,
     onCloseMenu: closeCommandMenu,
   });
+  const petCharacter = resolvePetCharacter(activeProvider);
+  const petCharacterRef = useRef(petCharacter);
+  petCharacterRef.current = petCharacter;
+
+  // One-shot micro-motions (tap hop, big-task celebrate, error/pat shake).
+  const { hop, shakeX, celebrateScale, playHop, playCelebrateHop, playErrorShake, playPatShake } =
+    usePetMicroMotions();
 
   // ---- pose trigger state --------------------------------------------------
   // These are refs, not state: the 500ms tick resolves the pose and is the only
@@ -594,6 +770,17 @@ function PetOverlayContent() {
   const idleRandomRef = useRef<{ pose: PoseName; pickedAt: number } | null>(null);
   /** Active pat reaction. */
   const patPoseRef = useRef<{ pose: PoseName; until: number } | null>(null);
+  /** Rapid 5-tap puffed/coaxed reaction. */
+  const puffedReactionRef = useRef<{ action: "puffed" | "coaxed"; until: number } | null>(null);
+  const rapidPatRef = useRef<{ count: number; lastAt: number; variant: number }>({
+    count: 0,
+    lastAt: 0,
+    variant: 0,
+  });
+  /** Short celebration window on turn completion (`proud` for >=8 tools, `happy` otherwise). */
+  const completionActionRef = useRef<{ action: "proud" | "happy"; until: number } | null>(null);
+  /** Short error hold window on `agentError` rising edge. */
+  const oopsUntilRef = useRef(0);
   /** Monotonic pat counter; drives the non-repeating standee rotation. */
   const patRotationRef = useRef(0);
   /** While dragging (and briefly after) the pickup standee wins. */
@@ -623,42 +810,86 @@ function PetOverlayContent() {
    *
    * A bare boolean is not enough: switching from a running agent A to an idle
    * agent B looks like "turn was open, now closed" and fired a spurious success,
-   * and the same for attention. The id makes an agent change rebuild the baseline
-   * silently instead of producing an edge.
+   * and the same for attention / error. The id makes an agent change rebuild the
+   * baseline silently instead of producing an edge or false sound cue.
    */
-  const previousTurnOpenRef = useRef<{ agentId: string | null; open: boolean }>({
+  const previousTurnOpenRef = useRef<{ agentId: string | null; open: boolean; toolCount: number }>({
     agentId: null,
     open: false,
+    toolCount: 0,
   });
-  const previousRequiresAttentionRef = useRef<{ agentId: string | null; requiring: boolean }>({
+  const previousAskRef = useRef<{ agentId: string | null; asking: boolean }>({
     agentId: null,
-    requiring: false,
+    asking: false,
+  });
+  const previousAgentErrorRef = useRef<{ agentId: string | null; error: boolean }>({
+    agentId: null,
+    error: false,
   });
   /** Previous todo baseline: whose list it was and how far it had got. */
   const previousTodoRef = useRef<{ agentId: string; completed: number } | null>(null);
 
-  // Success is an *edge*: the active turn going open -> closed (the previous
-  // implementation watched a `done` bucket that was already true at launch and
-  // then stayed true, so the success standee was effectively unreachable).
-  // Scoped to one agent: an agent change only rebuilds the baseline.
+  // Success is an *edge*: the active turn going open -> closed without error.
+  // Scoped to one agent: switching conversations only rebuilds the baseline so
+  // sounds and celebration animations never misfire on tab switches.
   useEffect(() => {
     const previous = previousTurnOpenRef.current;
-    previousTurnOpenRef.current = { agentId: activity.agentId, open: activity.turnOpen };
-    if (previous.agentId !== activity.agentId) return;
-    if (previous.open && !activity.turnOpen) successAtRef.current = Date.now();
-  }, [activity.agentId, activity.turnOpen]);
-
-  // Curiosity is an *edge* too: the agent starting to require attention, again
-  // scoped to one agent.
-  useEffect(() => {
-    const previous = previousRequiresAttentionRef.current;
-    previousRequiresAttentionRef.current = {
+    const sameAgent = previous.agentId === activity.agentId;
+    const trackedToolCount = activity.turnOpen
+      ? Math.max(sameAgent && previous.open ? previous.toolCount : 0, activity.turnToolCount)
+      : 0;
+    previousTurnOpenRef.current = {
       agentId: activity.agentId,
-      requiring: activity.requiresAttention,
+      open: activity.turnOpen,
+      toolCount: trackedToolCount,
     };
+    if (!sameAgent || !previous.open || activity.turnOpen || activity.agentError) return;
+    const now = Date.now();
+    successAtRef.current = now;
+    const completedTools = Math.max(previous.toolCount, activity.turnToolCount);
+    if (completedTools >= BIG_TASK_TOOL_THRESHOLD) {
+      completionActionRef.current = { action: "proud", until: now + PROUD_HOLD_MS };
+      playCelebrateHop();
+    } else {
+      completionActionRef.current = { action: "happy", until: now + HAPPY_HOLD_MS };
+      playHop();
+    }
+    if (appVisibleRef.current) playPetSound("done");
+    schedulePoseEvaluationRef.current?.();
+  }, [
+    activity.agentId,
+    activity.turnOpen,
+    activity.agentError,
+    activity.turnToolCount,
+    playCelebrateHop,
+    playHop,
+  ]);
+
+  // Waiting for permission or user attention is an *edge* too, scoped to one
+  // agent so switching to an already-waiting conversation does not replay `ask`.
+  const isAskingAttention = activity.hasPendingPermission || activity.requiresAttention;
+  useEffect(() => {
+    const previous = previousAskRef.current;
+    previousAskRef.current = { agentId: activity.agentId, asking: isAskingAttention };
     if (previous.agentId !== activity.agentId) return;
-    if (activity.requiresAttention && !previous.requiring) curiousAtRef.current = Date.now();
-  }, [activity.agentId, activity.requiresAttention]);
+    if (isAskingAttention && !previous.asking) {
+      curiousAtRef.current = Date.now();
+      if (appVisibleRef.current) playPetSound("ask");
+    }
+  }, [activity.agentId, isAskingAttention]);
+
+  // Agent error rising edge: brief horizontal shake + `oops` hold window, scoped
+  // to one agent.
+  useEffect(() => {
+    const previous = previousAgentErrorRef.current;
+    previousAgentErrorRef.current = { agentId: activity.agentId, error: activity.agentError };
+    if (previous.agentId !== activity.agentId) return;
+    if (activity.agentError && !previous.error) {
+      oopsUntilRef.current = Date.now() + OOPS_HOLD_MS;
+      playErrorShake();
+      schedulePoseEvaluationRef.current?.();
+    }
+  }, [activity.agentId, activity.agentError, playErrorShake]);
 
   // A completed todo step swaps in a celebration standee. Only real forward
   // progress inside one agent's own list counts: a fresh list (first hydration)
@@ -826,7 +1057,25 @@ function PetOverlayContent() {
       celebration: celebrationRef.current,
       idleRandom: idleRandomRef.current,
     });
+    const workAction = resolveCrosspetWorkAction({
+      toolName: activityNow.runningToolName,
+      commandText: activityNow.runningToolCommand,
+      thinking,
+      waiting,
+      error: activityNow.agentError,
+      character: petCharacterRef.current,
+    });
+    const nextActionOverride = resolvePetActionOverride({
+      now,
+      dragging: now < dragUntilRef.current,
+      puffedReaction: puffedReactionRef.current,
+      pat: patPoseRef.current,
+      workAction,
+      oopsUntil: oopsUntilRef.current,
+      completionAction: completionActionRef.current,
+    });
     setPetPose((current) => (current === pose ? current : pose));
+    setActionOverride((current) => (current === nextActionOverride ? current : nextActionOverride));
 
     // Schedule next evaluation at the earliest active pose-window expiry,
     // falling back to a calm idle cadence instead of polling at 2Hz.
@@ -836,7 +1085,10 @@ function PetOverlayContent() {
     const nextDelay = computeNextPoseDelayMs({
       now,
       pat: patPoseRef.current,
+      puffedReaction: puffedReactionRef.current,
       dragUntil: dragUntilRef.current,
+      oopsUntil: oopsUntilRef.current,
+      completionAction: completionActionRef.current,
       successAt: successAtRef.current,
       curiousAt: curiousAtRef.current,
       recentToolAt: activityNow.recentToolAt,
@@ -872,86 +1124,10 @@ function PetOverlayContent() {
         poseTimerRef.current = null;
       }
     };
-  }, [evaluatePoseAndSchedule, activity, todoTally]);
-
-  // The composer that owns the visible input box reports its ledge; the pet layer
-  // reproduces that composer's own keyboard translation so every coordinate here
-  // lives in the keyboard-closed frame.
-  const ledgeClaim = usePetLedgeStore(selectPetLedgeClaim);
-  const ledge = ledgeClaim?.ledge ?? null;
-  const petTranslation = useMemo(
-    () => ledgeClaim?.translation ?? { enabled: false, bottomClearance: 0 },
-    [ledgeClaim],
-  );
-  const petTranslationShared = useSharedValue(petTranslation);
-  useEffect(() => {
-    petTranslationShared.value = petTranslation;
-  }, [petTranslation, petTranslationShared]);
-
-  const bounds = useMemo(
-    () =>
-      resolveRestBounds({
-        width,
-        height,
-        size: PET_SIZE,
-        edgeMargin: EDGE_MARGIN,
-        topInset,
-        bottomInset,
-        ledge,
-      }),
-    [width, height, topInset, bottomInset, ledge],
-  );
-  const { minX, maxX, minY, maxY } = bounds;
-  const bottomPeekX = useMemo(
-    () => resolveBottomPeekXRange({ ledge, size: PET_SIZE, minX, maxX }),
-    [ledge, minX, maxX],
-  );
-
-  // Synchronously resolve the initial placement from module cache (or default
-  // corner) so remounting after hidden routes or theme switches never flashes at
-  // `(0, 0)` on the first frame.
-  const initialPlacement = useMemo(() => {
-    if (cachedPetPosition !== null) {
-      const stored = cachedPetPosition;
-      const resting = snapPetToPeekEdge(
-        stored.edge,
-        clampToBounds(stored, bounds),
-        bounds,
-        bottomPeekX,
-      );
-      const shift = peekShift(stored.edge, PET_SIZE, EDGE_MARGIN);
-      return {
-        x: resting.x,
-        y: resting.y,
-        shiftX: shift.x,
-        shiftY: shift.y,
-        edge: stored.edge,
-        bottomWeight: stored.edge === "bottom" ? 1 : 0,
-        chosen: { x: stored.x, y: stored.y } as { x: number; y: number } | null,
-      };
-    }
-    return {
-      x: Math.min(Math.max(minX, maxX), maxX),
-      y: Math.min(Math.max(minY, Math.min(height * 0.62, maxY)), maxY),
-      shiftX: 0,
-      shiftY: 0,
-      edge: null as PeekEdge | null,
-      bottomWeight: 0,
-      chosen: null as { x: number; y: number } | null,
-    };
-    // Initial snapshot for `useSharedValue` on mount only.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [evaluatePoseAndSchedule, activity, todoTally, petCharacter]);
 
   // Motion drivers. Perpetual idle breathe/sway lives in `PetIdleMotionView` on
-  // RN's native driver clock so Reanimated stays completely idle between gestures;
-  // `hop` is a one-shot retriggered by a tap.
-  const hop = useSharedValue(0);
-  /**
-   * The bottom peek's own 0 -> 1 settle, for its 90% shrink.
-   */
-  const bottomWeight = useSharedValue(initialPlacement.bottomWeight);
-
+  // RN's native driver clock so Reanimated stays completely idle between gestures.
   const x = useSharedValue(initialPlacement.x);
   const y = useSharedValue(initialPlacement.y);
   const pressScale = useSharedValue(1);
@@ -968,11 +1144,9 @@ function PetOverlayContent() {
   const clampLift = useSharedValue(0);
 
   const boundsShared = useSharedValue({ minX, maxX, minY, maxY });
-  const bottomPeekXShared = useSharedValue(bottomPeekX);
   useEffect(() => {
     boundsShared.value = { minX, maxX, minY, maxY };
-    bottomPeekXShared.value = bottomPeekX;
-  }, [boundsShared, bottomPeekXShared, minX, maxX, minY, maxY, bottomPeekX]);
+  }, [boundsShared, minX, maxX, minY, maxY]);
 
   const persist = useCallback((nextX: number, nextY: number, edge: PeekEdge | null) => {
     // A full-body position is written without the field at all, so a build from
@@ -992,16 +1166,12 @@ function PetOverlayContent() {
 
   /**
    * Apply an edge without a drag: restore, and any path that re-settles the cell.
-   *
-   * The weight is animated rather than assigned so the bottom peek's 90% scale
-   * arrives with the cell instead of snapping.
    */
   const applyPeek = useCallback(
     (edge: PeekEdge | null, nextX: number, nextY: number) => {
       const shift = peekShift(edge, PET_SIZE, EDGE_MARGIN);
       shiftX.value = shift.x;
       shiftY.value = shift.y;
-      bottomWeight.value = withTiming(edge === "bottom" ? 1 : 0, { duration: SETTLE_MS });
       x.value = nextX;
       y.value = nextY;
       peekEdgeShared.value = edge;
@@ -1030,19 +1200,17 @@ function PetOverlayContent() {
         const stored = parseStoredPosition(raw);
         if (stored === null) return undefined;
         cachedPetPosition = stored;
-        // Read the live bounds, not this mount-time closure: the composer usually
-        // reports its ledge before storage answers, and a bottom peek restored
-        // against the pre-ledge bounds (or outside the input box's columns) would
-        // stay there, since nothing else changes afterwards to re-settle it.
+        // Read the live bounds, not this mount-time closure. Legacy `"bottom"`
+        // records migrate to the nearer side edge for CrossPet characters.
         const liveBounds = boundsShared.value;
-        const resting = snapPetToPeekEdge(
-          stored.edge,
-          clampToBounds(stored, liveBounds),
-          liveBounds,
-          bottomPeekXShared.value,
-        );
+        const edge = resolveEffectivePeekEdge({
+          storedEdge: stored.edge,
+          x: stored.x,
+          bounds: liveBounds,
+        });
+        const resting = snapToPeekEdge(edge, clampToBounds(stored, liveBounds), liveBounds);
         chosen.value = { x: stored.x, y: stored.y };
-        applyPeek(stored.edge, resting.x, resting.y);
+        applyPeek(edge, resting.x, resting.y);
         return undefined;
       })
       .catch(() => {
@@ -1056,14 +1224,6 @@ function PetOverlayContent() {
   }, []);
 
   // Default corner on first layout, then follow the bounds when they change.
-  //
-  // A bounds change is not an assignment any more. The keyboard no longer moves
-  // `maxY` at all (the pet layer is translated with the composer instead), so what
-  // is left is a real layout change: a multi-line draft growing the input box, the
-  // attachment tray, a rotation. Assigning `x`/`y` there cancelled the settle
-  // spring that was still running and made the pet jump; a spring to the new
-  // resting point keeps a drop in flight intact and still ends up in the right
-  // place.
   const placed = useRef(false);
   useEffect(() => {
     if (!placed.current) {
@@ -1078,21 +1238,15 @@ function PetOverlayContent() {
     // finger (and the drop reads the freshest `boundsShared` anyway).
     if (draggingRef.current) return;
     const edge = peekEdgeShared.value;
-    const resting = snapPetToPeekEdge(
+    const resting = snapToPeekEdge(
       edge,
       clampToBounds(chosen.value ?? { x: x.value, y: y.value }, bounds),
       bounds,
-      bottomPeekX,
     );
-    // Both axes spring: this fires on a real layout change (a multi-line draft, the
-    // attachment tray, a rotation), and a spring keeps a settle that is still
-    // animating intact instead of snapping it. The along-the-edge axis is already
-    // inside `resting`, so the spring target *is* the clamped value — there is no
-    // separate "clamp immediately" step.
     x.value = withSpring(resting.x, SETTLE_SPRING);
     y.value = withSpring(resting.y, SETTLE_SPRING);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [minX, maxX, minY, maxY, height, bottomPeekX]);
+  }, [minX, maxX, minY, maxY, height]);
 
   // Keep the keyboard offset in step with the pet layer's own lift, on the UI
   // thread: the reaction converts `shift` to the layer's lift and recomputes the
@@ -1149,43 +1303,56 @@ function PetOverlayContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [topInset]);
 
-  /** Play wm-hop once. */
-  const playHop = useCallback(() => {
-    hop.value = 0;
-    hop.value = withSequence(
-      withTiming(1, { duration: 220, easing: Easing.out(Easing.quad) }),
-      withTiming(0, { duration: 380, easing: Easing.in(Easing.quad) }),
-    );
-  }, [hop]);
+  const triggerPuffedReaction = useCallback(() => {
+    const now = Date.now();
+    lastInteractionRef.current = now;
+    idleRandomRef.current = null;
+    const rapid = rapidPatRef.current;
+    rapid.count = 0;
+    rapid.lastAt = now;
+    const action: "puffed" | "coaxed" = rapid.variant % 2 === 0 ? "puffed" : "coaxed";
+    rapid.variant += 1;
+    puffedReactionRef.current = { action, until: now + PUFFED_HOLD_MS };
+    playPatShake();
+    playHop();
+    if (appVisibleRef.current) playPetSound("sparkle");
+    setActionOverride(action);
+    schedulePoseEvaluationRef.current?.();
+  }, [playHop, playPatShake]);
 
   /**
-   * A tap anywhere on the standee is a pat. The whole 96pt cell is one button:
-   * the upstream build's head / belly / tail hit zones are intentionally gone.
-   *
-   * The reaction standee is computed and applied **here**, not by the 500ms
-   * state-machine tick (waiting for the tick made every tap feel laggy). The
-   * same pose goes into `patPoseRef` so the tick's `resolveOverlayPose` keeps it
-   * until the hold expires.
-   *
-   * Consecutive pats rotate through `PAT_TAP_POSES` instead of picking randomly:
-   * with only three random standees taps repeated often enough to look like
-   * nothing happened. While the agent is busy the working pat still wins.
+   * A tap anywhere on the standee is a pat. Single taps rotate through
+   * `PAT_TAP_POSES` with a gentle hop and `sparkle` cue; 5 rapid taps within
+   * 1.5s trigger an alternating `puffed` / `coaxed` playful reaction.
    */
   const react = useCallback(() => {
     const now = Date.now();
     lastInteractionRef.current = now;
+    idleRandomRef.current = null;
+
+    const rapid = rapidPatRef.current;
+    const nextRapidCount = now - rapid.lastAt <= RAPID_PAT_WINDOW_MS ? rapid.count + 1 : 1;
+    rapid.lastAt = now;
+    if (nextRapidCount >= RAPID_PAT_THRESHOLD) {
+      triggerPuffedReaction();
+      return;
+    }
+
+    rapid.count = nextRapidCount;
+    if (appVisibleRef.current) playPetSound("sparkle");
     const rawPose = (stateRef.current as MachineSnapshot | undefined)?.pose;
     const working = rawPose === "running" || rawPose === "thinking";
     const rotation = patRotationRef.current;
     patRotationRef.current = rotation + 1;
     const pose = working ? WORKING_PAT_POSE : nextPatPose(rotation);
+    puffedReactionRef.current = null;
     patPoseRef.current = { pose, until: now + PAT_HOLD_MS };
-    idleRandomRef.current = null;
     playHop();
     // Apply immediately instead of waiting for the next timer, and arm the pat expiry.
     setPetPose((current) => (current === pose ? current : pose));
+    setActionOverride(null);
     schedulePoseEvaluationRef.current?.();
-  }, [playHop]);
+  }, [playHop, triggerPuffedReaction]);
 
   // ---- tap bursts, photo, command center, command menu ---------------------
   // Counting instead of `Exclusive(doubleTap, singleTap)`: a single tap must pat
@@ -1234,6 +1401,13 @@ function PetOverlayContent() {
     tapBurstCountRef.current += 1;
     const nextCount = tapBurstCountRef.current;
     if (tapBurstTimerRef.current !== null) clearTimeout(tapBurstTimerRef.current);
+    // 5+ rapid taps in one burst mean playful rapid patting, not triple-tap tab
+    // switching: fire the puffed/coaxed reaction right away and close the burst.
+    if (nextCount >= RAPID_PAT_THRESHOLD) {
+      resetTapBurst();
+      triggerPuffedReaction();
+      return;
+    }
     // The first tap reacts right away; only the upgrade waits for the window.
     if (nextCount === 1) react();
     tapBurstTimerRef.current = setTimeout(() => {
@@ -1241,10 +1415,15 @@ function PetOverlayContent() {
       tapBurstCountRef.current = 0;
       tapBurstTimerRef.current = null;
       const action = resolveTapBurstAction(count);
-      if (action === "double") insertLatestPhoto();
-      else if (action === "triple") openWorkspaceTabSwitcher();
+      if (action === "double") {
+        rapidPatRef.current.count = 0;
+        insertLatestPhoto();
+      } else if (action === "triple") {
+        rapidPatRef.current.count = 0;
+        openWorkspaceTabSwitcher();
+      }
     }, TAP_BURST_WINDOW_MS);
-  }, [insertLatestPhoto, openWorkspaceTabSwitcher, react]);
+  }, [insertLatestPhoto, openWorkspaceTabSwitcher, react, resetTapBurst, triggerPuffedReaction]);
 
   // Never leave a burst timer behind when the overlay unmounts.
   useEffect(() => {
@@ -1261,6 +1440,7 @@ function PetOverlayContent() {
     // A drag is not a click: drop any pending burst count.
     resetTapBurst();
     setPetPose((current) => (current === PICK_UP_POSE ? current : PICK_UP_POSE));
+    setActionOverride("surprised");
   }, [resetTapBurst]);
 
   const dragEnded = useCallback(() => {
@@ -1302,7 +1482,6 @@ function PetOverlayContent() {
           shiftY.value = 0;
           keyboardClamp.value = clampLift.value;
           draggingShared.value = true;
-          bottomWeight.value = withTiming(0, { duration: SETTLE_MS });
           originX.value = x.value;
           originY.value = y.value;
           pressScale.value = withSpring(1.08, { damping: 20, stiffness: 220 });
@@ -1320,23 +1499,13 @@ function PetOverlayContent() {
           // rebuilt when they change, or RNGH cancels a drag that is in flight
           // (a multi-line draft growing the input box is enough to do it).
           const restBounds = boundsShared.value;
-          const peekX = bottomPeekXShared.value;
           const startedOn = dragStartEdge.value;
           dragStartEdge.value = null;
           const clamped = {
             x: Math.min(Math.max(restBounds.minX, x.value), restBounds.maxX),
             y: Math.min(Math.max(restBounds.minY, y.value), restBounds.maxY),
           };
-          // A drag that starts on a peek edge is measured by how far it moved away
-          // from that edge, not by where the clamped cell ended up. `onStart` folds
-          // the peek offset into `x`, so a left peek begins the drag at x = -23.2 —
-          // 25.205pt outside `minX`. Judging the absolute position there means the
-          // user must pull that far before the threshold is met, which is what made
-          // the pet feel stuck to the edge. Pulling `PEEK_RELEASE_PX` away releases
-          // it, which is a longer pull than the distance that attaches it.
-          //
-          // A free drag also takes the release velocity into account, so a flick
-          // towards an edge attaches even when it stopped short of the threshold.
+          // All four CrossPet characters peek from the left and right edges only.
           const edge = resolveSettledDropEdge({
             startedOn,
             translationX: event.translationX,
@@ -1348,14 +1517,8 @@ function PetOverlayContent() {
             threshold: PEEK_SNAP_PX,
             releaseThreshold: PEEK_RELEASE_PX,
             projectionMs: FLICK_PROJECTION_MS,
+            allowBottom: false,
           });
-          // `snapPetToPeekEdge` clamps as well: a free drop at the window border is
-          // not on any edge, and a bottom peek is additionally kept inside the
-          // input box's columns.
-          //
-          // A free drop rests where the glide would end, not where the finger lifted.
-          // The spring carries the release velocity, so aiming it back at the lift
-          // point made a thrown pet overshoot and rubber-band back to it.
           const resting =
             edge === null
               ? projectReleasePoint({
@@ -1365,20 +1528,9 @@ function PetOverlayContent() {
                   projectionMs: FLICK_PROJECTION_MS,
                   bounds: restBounds,
                 })
-              : snapPetToPeekEdge(edge, clamped, restBounds, peekX);
-          // `peekShift` already compensates for the bottom peek's 90% scale, so it
-          // takes the unscaled size; passing a scaled size applied the shrink twice
-          // and left the crop line ~1.2pt above the input box.
+              : snapToPeekEdge(edge, clamped, restBounds);
           const shift = peekShift(edge, PET_SIZE, EDGE_MARGIN);
-          // The release velocity is handed to the spring so the settle continues the
-          // gesture instead of restarting from rest, scaled down because a
-          // critically damped spring adds its own overtravel on top (see
-          // `RELEASE_VELOCITY_SCALE`). `overshootClamping` on the axis that crosses
-          // the edge: a critically damped spring is only non-overshooting when it
-          // starts from zero velocity, and a real flick has plenty, so without the
-          // clamp the crop line would ride past the input box's top edge and come
-          // back.
-          const crossesY = edge === "bottom" || shift.y !== 0;
+          const crossesY = shift.y !== 0;
           const crossesX = edge === "left" || edge === "right" || shift.x !== 0;
           x.value = withSpring(resting.x, {
             ...SETTLE_SPRING,
@@ -1392,7 +1544,6 @@ function PetOverlayContent() {
           });
           shiftX.value = withSpring(shift.x, SETTLE_SPRING);
           shiftY.value = withSpring(shift.y, SETTLE_SPRING);
-          bottomWeight.value = withTiming(edge === "bottom" ? 1 : 0, { duration: SETTLE_MS });
           // The shared value is the truth for the edge. It is written here on the
           // UI thread, and `setPeekEdge` only mirrors it for the standee render, so
           // a grab in the same frame reads the right answer and a slow JS render
@@ -1405,26 +1556,13 @@ function PetOverlayContent() {
         })
         .onFinalize(() => {
           pressScale.value = withSpring(1, { damping: 20, stiffness: 220 });
-          // A cancelled pan never reaches `onEnd`, so nothing has clamped the
-          // cell yet: `onStart` folded the peek offset in, which leaves e.g. a
-          // left peek at x = -23.205 — outside the bounds — and the peek state
-          // was already cleared, so it would stay there. `onEnd` has normally
-          // already settled it; re-clamping is a no-op in that case.
           if (!dragSettled.value) {
-            // Restore the edge the drag *started* on, not the shared value: `onEnd`
-            // can have rewritten that in this same frame, and `onStart` already
-            // cleared the JS mirror, zeroed the shift and started easing the weight
-            // to zero. Restoring the cell alone would leave the art (full-body, at
-            // weight 0) sitting on a peek's cell while the shared edge still said
-            // "hanging on the ledge". `onEnd` normally already settled it, in
-            // which case `dragSettled` is true and none of this runs.
             const startedOn = dragStartEdge.value;
-            const resting = resolveCancelledDropResting({
-              position: { x: x.value, y: y.value },
+            const resting = settleCancelledDrag(
+              { x: x.value, y: y.value },
               startedOn,
-              bounds: boundsShared.value,
-              bottomPeekX: bottomPeekXShared.value,
-            });
+              boundsShared.value,
+            );
             chosen.value = { x: resting.x, y: resting.y };
             x.value = withSpring(resting.x, SETTLE_SPRING);
             y.value = withSpring(resting.y, SETTLE_SPRING);
@@ -1432,9 +1570,6 @@ function PetOverlayContent() {
               const shift = peekShift(startedOn, PET_SIZE, EDGE_MARGIN);
               shiftX.value = withSpring(shift.x, SETTLE_SPRING);
               shiftY.value = withSpring(shift.y, SETTLE_SPRING);
-              bottomWeight.value = withTiming(startedOn === "bottom" ? 1 : 0, {
-                duration: SETTLE_MS,
-              });
               peekEdgeShared.value = startedOn;
               runOnJS(setPeekEdge)(startedOn);
             }
@@ -1479,37 +1614,25 @@ function PetOverlayContent() {
   const petStyle = useAnimatedStyle(() => {
     return {
       transform: [
-        { translateX: x.value + shiftX.value },
+        { translateX: x.value + shiftX.value + shakeX.value },
         {
           translateY: y.value + shiftY.value + keyboardClamp.value - hop.value * HOP_PX,
         },
         {
-          // Eased on `bottomWeight` rather than read off the current edge, so the
-          // bottom peek shrinks and grows continuously, side peeks never shrink, and
-          // a dragged pet is always full size even while `peekEdgeShared` still
-          // names the edge it was grabbed from.
-          scale: resolvePetSpriteScale({
-            pressScale: pressScale.value,
-            bottomWeight: bottomWeight.value,
-            bottomScale: BOTTOM_PEEK_SCALE,
-          }),
+          scale: pressScale.value * celebrateScale.value,
         },
       ],
     };
   });
 
-  // State -> pose -> standee. `computeState` (and the trigger layer) produce an
-  // upstream pose name; `POSE_ASSETS` maps it to one of the 79 standees. This
-  // link is the product: different states must look different.
-  //
-  // A pet hanging off an edge draws its peek standee instead. The peek family
-  // is a separate art set, not a state pose: `resolveOverlayPose` keeps running
-  // underneath (so leaving the edge lands on the pose the state machine wanted
-  // all along) and this only decides what is drawn.
-  const standee =
-    peekEdge === null
-      ? (POSE_ASSETS[petPose] ?? POSE_ASSETS["idle-cute"])
-      : POSE_ASSETS[PEEK_POSES[peekEdge]];
+  // Resolve the active CrossPet character's standee for the current pose,
+  // side peek edge, and high-priority work/interaction action override.
+  const standee = resolveCharacterStandee({
+    character: petCharacter,
+    pose: petPose,
+    peekEdge,
+    actionOverride,
+  });
 
   return (
     // `box-none` keeps the rest of the screen interactive: only the pet cell

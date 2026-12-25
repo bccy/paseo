@@ -269,9 +269,11 @@ export function resolveSettledDropEdge(input: {
   readonly threshold: number;
   readonly releaseThreshold: number;
   readonly projectionMs: number;
+  readonly allowBottom?: boolean;
 }): PeekEdge | null {
   "worklet";
   const { startedOn, translationX, translationY, position, bounds, threshold } = input;
+  const allowBottom = input.allowBottom ?? true;
   if (startedOn !== null) {
     return resolveDragDropEdge({
       startedOn,
@@ -280,6 +282,7 @@ export function resolveSettledDropEdge(input: {
       position,
       bounds,
       threshold: input.releaseThreshold,
+      allowBottom,
     });
   }
   // A free drag is judged where the glide would end, not where the finger lifted:
@@ -292,7 +295,7 @@ export function resolveSettledDropEdge(input: {
     projectionMs: input.projectionMs,
     bounds,
   });
-  return resolveDropEdge(projected, bounds, threshold);
+  return resolveDropEdge(projected, bounds, threshold, allowBottom);
 }
 
 /** Keep a bottom peek inside the input box's columns; side peeks are untouched. */

@@ -93,6 +93,24 @@ const KNOWN_COMMAND_LABELS: Readonly<Record<string, string>> = {
   new: "新建会话",
   feedback: "记录会话反馈",
   permission: "切换权限与审批预设",
+  advisor: "启用强模型顾问",
+  agents: "管理子代理",
+  autocompact: "设置自动压缩阈值",
+  color: "设置输入框颜色",
+  config: "按项修改设置",
+  effort: "设置思考强度",
+  fast: "切换快速模式",
+  focus: "切换专注视图",
+  import: "导入其他代理配置",
+  insights: "生成会话分析报告",
+  "list-agents": "查看可通信会话",
+  mcp: "管理 MCP 服务",
+  "output-style": "切换输出风格",
+  recap: "生成一句话摘要",
+  "reload-plugins": "重载会话插件",
+  "reload-skills": "重载磁盘技能",
+  rename: "重命名当前会话",
+  "skill-doctor": "诊断闲置技能开销",
 };
 
 /** Chinese labels for common skills surfaced through slash commands. */
@@ -143,6 +161,27 @@ const KNOWN_SKILL_LABELS: Readonly<Record<string, string>> = {
   plugin: "管理与开发插件",
   theme: "定制界面主题",
   "ui-plugin-navigation": "导航界面插件面板",
+  "auto-mode-setup": "配置自动审批环境",
+  batch: "并行批量改码提 PR",
+  "claude-api": "Claude API 与 SDK 参考",
+  "claude-approvals": "审批策略配置指南",
+  "code-review": "全面代码缺陷审查",
+  dataviz: "数据图表可视化指南",
+  "deep-research": "多源深度调研报告",
+  "design-sync": "同步设计系统组件",
+  doctor: "诊断修复 Claude 配置",
+  "fewer-permission-prompts": "生成只读白名单降弹窗",
+  "plugin-authoring": "编写 Claude 扩展模块",
+  run: "启动并实测当前应用",
+  "run-skill-generator": "生成项目运行技能",
+  "security-review": "分支改动安全审查",
+  simplify: "代码精简与重构清理",
+  "store-screenshots": "刷新应用商店截图",
+  "team-onboarding": "生成团队上手指南",
+  "update-config": "配置 Hooks 与权限规则",
+  verify: "端到端行为验收验证",
+  "workflow-authoring": "编写工作流编排脚本",
+  "workflow-launch-exec": "执行服务端工作流交接",
 };
 
 /**
@@ -195,6 +234,39 @@ const IMMEDIATE_REMOTE_COMMAND_NAMES = new Set<string>([
   "export",
   "undo",
   "heapdump",
+  "recap",
+  "reload-skills",
+  "list-agents",
+  "insights",
+  "skill-doctor",
+]);
+
+/**
+ * Built-in session/control commands that some providers (notably Claude Code's
+ * flat command list) advertise with `kind: "skill"` even though they are native
+ * slash commands rather than reusable skills.
+ */
+const BUILTIN_COMMANDS_MARKED_AS_SKILL = new Set<string>([
+  "advisor",
+  "agents",
+  "autocompact",
+  "color",
+  "config",
+  "effort",
+  "fast",
+  "focus",
+  "goal",
+  "import",
+  "insights",
+  "list-agents",
+  "mcp",
+  "model",
+  "output-style",
+  "recap",
+  "reload-plugins",
+  "reload-skills",
+  "rename",
+  "skill-doctor",
 ]);
 
 const SKILL_DESCRIPTION_MAX_COMMAND_LENGTH = 80;
@@ -248,6 +320,16 @@ function isUsageQuotaCommand(command: RemoteSlashCommand): boolean {
   return command.name === "usage" && /\b(token usage|account quota)\b/i.test(command.description);
 }
 
+function isMisclassifiedBuiltinCommand(command: RemoteSlashCommand): boolean {
+  if (isUsageQuotaCommand(command)) return true;
+  if (!BUILTIN_COMMANDS_MARKED_AS_SKILL.has(command.name)) return false;
+  const desc = singleLine(command.description);
+  if (desc.length > 120) return false;
+  if (SKILL_TRIGGER_PHRASE_PATTERN.test(desc)) return false;
+  if (/\((?:user|project)\)\s*$/i.test(desc)) return false;
+  return true;
+}
+
 /** Visual width of a menu label (ASCII = 1, CJK/full-width = 2) for clean short-to-long sorting. */
 function labelDisplayWidth(text: string): number {
   let width = 0;
@@ -268,7 +350,7 @@ function compareByLabelLength(a: PetSlashCommand, b: PetSlashCommand): number {
 }
 
 function resolveRemoteTab(command: RemoteSlashCommand): PetSlashCommandTab {
-  if (isUsageQuotaCommand(command)) {
+  if (isMisclassifiedBuiltinCommand(command)) {
     return "command";
   }
   if (command.kind?.trim().toLowerCase() === "skill") {

@@ -71,6 +71,7 @@ describe("pet activity", () => {
       runningToolCommand: "pwd",
       runningToolAt: 50,
       recentToolAt: 150,
+      turnToolCount: 2,
       keywordId: "hello",
       userAt: 100,
     });
@@ -92,8 +93,70 @@ describe("pet activity", () => {
     expect(select({ sessions: { host: { ...live, agents } } })).toMatchObject({
       runningToolName: null,
       recentToolAt: 150,
+      turnToolCount: 1,
       userAt: 100,
     });
+  });
+
+  it("counts all tool calls in the latest completed turn across head and tail without leaking older turns", () => {
+    const select = createPetActivitySelector(() => null);
+    const session = makeSession("host");
+    const agent = session.agents.get("root")!;
+    const idleAgents = new Map<string, PetAgent>([
+      [
+        "root",
+        {
+          ...agent,
+          turn: { phase: "idle", cancellationRequestId: null },
+          status: "idle",
+        },
+      ],
+    ]);
+    const olderMessage: StreamItem = {
+      ...message,
+      id: "older-prompt",
+      turnId: "turn-0",
+      timestamp: new Date(10),
+    };
+    const latestMessage: StreamItem = {
+      ...message,
+      id: "latest-prompt",
+      turnId: "turn-1",
+      timestamp: new Date(100),
+    };
+    const makeDoneTool = (id: string, at: number): StreamItem => ({
+      ...tool,
+      id,
+      timestamp: new Date(at),
+      payload: {
+        source: "agent",
+        data: { ...tool.payload.data, callId: id, status: "completed" },
+      },
+    });
+    const tail: StreamItem[] = [
+      olderMessage,
+      makeDoneTool("old-tool", 20),
+      latestMessage,
+      makeDoneTool("t1", 110),
+      makeDoneTool("t2", 120),
+      makeDoneTool("t3", 130),
+    ];
+    const head: StreamItem[] = [
+      makeDoneTool("t4", 140),
+      makeDoneTool("t5", 150),
+      makeDoneTool("t6", 160),
+      makeDoneTool("t7", 170),
+      makeDoneTool("t8", 180),
+    ];
+    const live = {
+      ...session,
+      agents: idleAgents,
+      agentStreamTail: new Map([["root", tail]]),
+      agentStreamHead: new Map([["root", head]]),
+    };
+    const snapshot = select({ sessions: { host: live } });
+    expect(snapshot.turnOpen).toBe(false);
+    expect(snapshot.turnToolCount).toBe(8);
   });
 
   it("reuses unchanged history on streaming updates and reads replacements even at the same length", () => {

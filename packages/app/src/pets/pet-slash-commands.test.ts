@@ -384,6 +384,40 @@ describe("buildPetSlashCommandSections", () => {
       "DeepSeek 并行实现审查",
       "OpenAI 文档与 API 问答",
     ]);
+
+    const claudeResult = buildPetSlashCommandSections({
+      isDraftContext: true,
+      remote: [
+        { name: "config", description: "Set a setting by key", kind: "skill" },
+        { name: "fast", description: "Toggle fast mode (Opus 5.5)", kind: "skill" },
+        { name: "effort", description: "Set the model's effort level", kind: "skill" },
+        { name: "rename", description: "Rename the current conversation", kind: "skill" },
+        { name: "model", description: "Set the AI model for Claude Code", kind: "skill" },
+        { name: "recap", description: "Generate a one-line session recap now", kind: "skill" },
+        { name: "color", description: "Set the prompt bar color for this session", kind: "skill" },
+        {
+          name: "advisor",
+          description: "Let Claude consult a stronger model at key moments",
+          kind: "skill",
+        },
+        { name: "simplify", description: "Review the changed code for reuse", kind: "skill" },
+        { name: "security-review", description: "Complete a security review", kind: "skill" },
+      ],
+    });
+    expect(claudeResult.commands.map((item) => [item.name, item.label, item.execution])).toEqual([
+      ["model", "切换模型", "insert"],
+      ["config", "按项修改设置", "insert"],
+      ["fast", "切换快速模式", "insert"],
+      ["effort", "设置思考强度", "insert"],
+      ["advisor", "启用强模型顾问", "insert"],
+      ["color", "设置输入框颜色", "insert"],
+      ["recap", "生成一句话摘要", "immediate"],
+      ["rename", "重命名当前会话", "insert"],
+    ]);
+    expect(claudeResult.skills.map((item) => [item.name, item.label])).toEqual([
+      ["security-review", "分支改动安全审查"],
+      ["simplify", "代码精简与重构清理"],
+    ]);
   });
 
   it("assigns execution policies across confirm, immediate, and insert", () => {

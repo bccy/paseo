@@ -1,0 +1,69 @@
+CrossPet Character & Sound Assets Notice
+
+Upstream repository: https://github.com/lokicorvus/crosspet
+Included characters: deepseek, claude, gpt, gemini (normalized to 384x384 RGBA WebP for Paseo)
+Included sounds: sounds/done.wav, sounds/ask.wav, sounds/sparkle.wav (from upstream `app/web/sounds/`)
+
+================================================================================
+1. Character Artwork License — CC BY-NC-SA 4.0
+================================================================================
+
+All character artwork files under this directory (`deepseek/`, `claude/`,
+`gpt/`, `gemini/`) are adapted from CrossPet (`characters/`) and are licensed
+under the Creative Commons Attribution-NonCommercial-ShareAlike 4.0
+International License (CC BY-NC-SA 4.0):
+
+  https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+You may share and adapt this artwork under the following terms:
+- Attribution: Credit CrossPet (https://github.com/lokicorvus/crosspet) and the
+  original character concept creators listed below.
+- NonCommercial: You may not use the artwork for commercial purposes.
+- ShareAlike: If you remix, transform, or build upon the artwork, you must
+  distribute your contributions under the same CC BY-NC-SA 4.0 license.
+
+Upstream character design attributions (from CrossPet `characters/LICENSE.md`):
+- DeepSeek: Prototype "Mingyue" (溟月) by 上善无形 (2025-06, CC BY-NC-SA 4.0);
+  deep-blue maid whale-musume ("大肥鱼") by Bilibili creator ZipZipPipe,
+  redrawn for CrossPet.
+- Claude: Community Claude-chan character concept (copper-orange long hair,
+  orange flower hair ornament, book), redrawn for CrossPet.
+- GPT: "White Dragon Onee-san" (御姐白龙) by Bilibili creator ZipZipPipe,
+  redrawn for CrossPet.
+- Gemini: Community Gemini-chan character concept (cat ears, heterochromia,
+  four-pointed star hair ornament), redrawn for CrossPet.
+
+References listed by upstream:
+- Moegirlpedia DeepSeek-chan: https://zh.moegirl.org.cn/DeepSeek%E5%A8%98
+- ai-school-op: https://github.com/lshhhhhhh/ai-school-op
+- openpet-ai-girls: https://github.com/AwesomeHou/openpet-ai-girls
+
+"DeepSeek", "Claude", "GPT", "ChatGPT", "Codex", and "Gemini" are trademarks of
+their respective owners. This is an unofficial fan/community asset integration
+and is not affiliated with those companies.
+
+================================================================================
+2. Upstream Code & Sound Assets License — MIT License
+================================================================================
+
+MIT License
+
+Copyright (c) 2026 lokicorvus and CrossPet contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

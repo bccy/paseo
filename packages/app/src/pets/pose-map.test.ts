@@ -257,6 +257,16 @@ describe("resolveDropEdge", () => {
       "bottom",
     );
   });
+
+  it("skips the bottom edge and falls back to side edges or free when allowBottom is false", () => {
+    expect(resolveDropEdge({ x: 150, y: bounds.maxY + 40 }, bounds, threshold, false)).toBeNull();
+    expect(
+      resolveDropEdge({ x: bounds.minX - 40, y: bounds.maxY + 40 }, bounds, threshold, false),
+    ).toBe("left");
+    expect(
+      resolveDropEdge({ x: bounds.maxX + 40, y: bounds.maxY + 40 }, bounds, threshold, false),
+    ).toBe("right");
+  });
 });
 
 describe("resolveDragDropEdge", () => {
@@ -334,6 +344,35 @@ describe("resolveDragDropEdge", () => {
         position: { x: 150, y: 400 },
       }),
     ).toBe("left");
+  });
+
+  it("disables bottom snap and drops an existing bottom peek when allowBottom is false", () => {
+    expect(
+      resolveDragDropEdge({
+        ...base,
+        startedOn: null,
+        position: { x: 150, y: bounds.maxY + 40 },
+        allowBottom: false,
+      }),
+    ).toBeNull();
+    expect(
+      resolveDragDropEdge({
+        ...base,
+        startedOn: "bottom",
+        translationY: 0,
+        position: { x: 150, y: bounds.maxY },
+        allowBottom: false,
+      }),
+    ).toBeNull();
+    expect(
+      resolveDragDropEdge({
+        ...base,
+        startedOn: "right",
+        translationX: 0,
+        position: { x: bounds.maxX, y: 400 },
+        allowBottom: false,
+      }),
+    ).toBe("right");
   });
 });
 
@@ -530,6 +569,16 @@ describe("resolvePeekEdge", () => {
     // Only reachable on a viewport narrow enough for the two zones to overlap.
     const narrow = { minX: 0, maxX: 10, minY: 0, maxY: 500 };
     expect(resolvePeekEdge({ x: 5, y: 250 }, narrow, threshold)).toBe("left");
+  });
+
+  it("ignores the bottom edge when allowBottom is false", () => {
+    expect(resolvePeekEdge({ x: 150, y: bounds.maxY }, bounds, threshold, false)).toBeNull();
+    expect(resolvePeekEdge({ x: bounds.minX, y: bounds.maxY }, bounds, threshold, false)).toBe(
+      "left",
+    );
+    expect(resolvePeekEdge({ x: bounds.maxX, y: bounds.maxY }, bounds, threshold, false)).toBe(
+      "right",
+    );
   });
 });
 

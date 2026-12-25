@@ -73,6 +73,7 @@ interface StreamSummary {
   running: AgentToolCallItem | null;
   recent: AgentToolCallItem | null;
   thought: boolean | undefined;
+  toolCount: number;
   atBoundary: boolean;
 }
 
@@ -81,6 +82,7 @@ const EMPTY_STREAM: StreamSummary = {
   running: null,
   recent: null,
   thought: undefined,
+  toolCount: 0,
   atBoundary: false,
 };
 
@@ -98,10 +100,10 @@ function summarize(items: readonly StreamItem[], openTurnId: string | null): Str
         break;
       }
     } else if (isAgentToolCallItem(item)) {
+      result.toolCount += 1;
       result.recent ??= item;
       if (item.payload.data.status === "running") result.running ??= item;
     }
-    if (result.user && result.running) break;
   }
   return result;
 }
@@ -132,10 +134,11 @@ interface Signals {
   running: AgentToolCallItem | null;
   recent: AgentToolCallItem | null;
   thought: boolean;
+  turnToolCount: number;
 }
 
 function activitySnapshot(
-  { agent, user, running, recent, thought }: Signals,
+  { agent, user, running, recent, thought, turnToolCount }: Signals,
   keywordId: string | null,
 ) {
   return {
@@ -146,6 +149,7 @@ function activitySnapshot(
     recentToolName: recent?.payload.data.name ?? null,
     recentToolCommand: commandOf(recent),
     recentToolAt: recent?.timestamp.getTime() ?? 0,
+    turnToolCount,
     turnOpen: agent?.turn.phase === "open",
     thought,
     keywordId,
@@ -157,7 +161,7 @@ function activitySnapshot(
 }
 
 const EMPTY_ACTIVITY = activitySnapshot(
-  { ...EMPTY_STREAM, agent: undefined, thought: false },
+  { ...EMPTY_STREAM, agent: undefined, thought: false, turnToolCount: 0 },
   null,
 );
 
@@ -168,14 +172,16 @@ function createSignalReader() {
     const turnOpen = turn.phase === "open";
     const turnId = turnOpen ? turn.turnId : null;
     const head = read(session.agentStreamHead.get(agent.id), turnId);
-    const complete = head.atBoundary || (head.user && head.running);
-    const tail = complete ? EMPTY_STREAM : read(session.agentStreamTail.get(agent.id), turnId);
+    const tail = head.atBoundary
+      ? EMPTY_STREAM
+      : read(session.agentStreamTail.get(agent.id), turnId);
     return {
       agent,
       user: head.user ?? tail.user,
       running: turnOpen ? (head.running ?? tail.running) : null,
       recent: head.recent ?? tail.recent,
       thought: turnOpen && (head.thought ?? tail.thought ?? false),
+      turnToolCount: head.toolCount + tail.toolCount,
     };
   };
 }
@@ -201,13 +207,14 @@ export function createPetActivitySelector(
     const agent = session.agents.get(active.agentId);
     if (!agent) return EMPTY_ACTIVITY;
     const signals = readSignals(session, agent);
-    const { user, running, recent, thought } = signals;
+    const { user, running, recent, thought, turnToolCount } = signals;
     if (
       previous?.agent === agent &&
       previous.user === user &&
       previous.running === running &&
       previous.recent === recent &&
-      previous.thought === thought
+      previous.thought === thought &&
+      previous.turnToolCount === turnToolCount
     )
       return result;
     if (user && !keywords.has(user)) keywords.set(user, matchKeyword(user.text, true));
