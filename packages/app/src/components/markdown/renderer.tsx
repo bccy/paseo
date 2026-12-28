@@ -46,6 +46,7 @@ import {
   type LinkMenuWorkspace,
 } from "./link-menu";
 import { WEB_RENDERERS } from "./renderers";
+import { resolveMarkdownSelectionMenuConfig } from "./selection-menu";
 import { createMarkdownStyles } from "./styles";
 import {
   PENDING_MARKDOWN_IMAGE,
@@ -420,7 +421,8 @@ function MarkdownPartBody({
   const { markdown, imageSources, linkRecognition, linkSource, isBuiltInLink } = source;
   const { builtInLinkPattern } = source;
   const actions = useAssistantFileLinkActions();
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const selectionMenuConfig = resolveMarkdownSelectionMenuConfig(i18n.language);
   const toast = useOptionalToast();
   // Read where the link is drawn: an overlay can open inside the surface that owns the matchers.
   const leaveOverlay = useLeavePluginOverlay();
@@ -529,6 +531,7 @@ function MarkdownPartBody({
                   selectable={selectable}
                   md4cFlags={softBreaks === "join" ? JOINED_SOFT_BREAKS_MD4C_FLAGS : MD4C_FLAGS}
                   linkRecognition={linkRecognition}
+                  selectionMenuConfig={selectionMenuConfig}
                   enableTaskListItemToggle={false}
                   enableLinkPreview={false}
                   enableBlockContextMenu={false}

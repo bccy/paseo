@@ -138,6 +138,8 @@ it("allows all orientations on iPhone and iPad", async () => {
     ];
     expect(plist.UISupportedInterfaceOrientations).toEqual(orientations);
     expect(plist["UISupportedInterfaceOrientations~ipad"]).toEqual(orientations);
+    expect(plist.CFBundleAllowMixedLocalizations).toBe(true);
+    expect(plist.CFBundleLocalizations).toEqual(expect.arrayContaining(["en", "zh-Hans"]));
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -161,6 +161,8 @@ module.exports = ({ config } = {}) => {
       infoPlist: {
         NSMicrophoneUsageDescription: "This app needs access to the microphone for voice commands.",
         ITSAppUsesNonExemptEncryption: false,
+        CFBundleAllowMixedLocalizations: true,
+        CFBundleLocalizations: ["en", "ar", "es", "fr", "ja", "ko", "pt-BR", "ru", "zh-Hans"],
       },
       bundleIdentifier: variant.packageId,
       ...(variant.googleServiceInfoPlist
