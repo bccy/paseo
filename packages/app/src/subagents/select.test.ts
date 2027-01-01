@@ -1,3 +1,4 @@
+import { selectSubagentBucket } from "@/stores/session-agent-index";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -5,6 +6,7 @@ import {
   selectProviderSubagentsForParent,
   selectSubagentsForParent,
 } from "./select";
+import { isFinishedSubagent } from "./archive-finished";
 import { createWorkspaceAgentVisibilitySelector } from "@/workspace-tabs/agent-visibility";
 import { getProviderSubagentDescriptor } from "./provider-index";
 import { providerSubagentKey, useProviderSubagentStore } from "./provider-store";
@@ -404,6 +406,51 @@ describe("selectSubagentsForParent", () => {
     expect(childRows.map((row) => row.id)).toEqual(["grandchild"]);
   });
 
+  it("marks only trees with active descendants", () => {
+    setAgents([
+      makeAgent({ id: "parent" }),
+      makeAgent({ id: "busy-tree", parentAgentId: "parent" }),
+      makeAgent({ id: "idle-middle", parentAgentId: "busy-tree" }),
+      makeAgent({ id: "running-leaf", parentAgentId: "idle-middle", status: "running" }),
+      makeAgent({ id: "finished-tree", parentAgentId: "parent" }),
+      makeAgent({ id: "finished-leaf", parentAgentId: "finished-tree" }),
+      makeAgent({
+        id: "archived-leaf",
+        parentAgentId: "finished-tree",
+        status: "running",
+        archivedAt: AGENT_TIMESTAMP,
+      }),
+    ]);
+
+    const rows = selectSubagentsForParent(
+      useSessionStore.getState(),
+      { serverId: SERVER_ID, parentAgentId: "parent" },
+      EMPTY_PENDING_ARCHIVE_IDS,
+    );
+
+    expect(rows.map((row) => [row.id, row.kind === "paseo" && row.hasBusyDescendant])).toEqual([
+      ["busy-tree", true],
+      ["finished-tree", false],
+    ]);
+    expect(rows.filter(isFinishedSubagent).map((row) => row.id)).toEqual(["finished-tree"]);
+  });
+
+  it("does not add descendants the daemon already counted", () => {
+    setAgents([
+      makeAgent({ id: "parent" }),
+      makeAgent({ id: "child", parentAgentId: "parent", waitingOn: 2 }),
+      makeAgent({ id: "grandchild", parentAgentId: "child", status: "running" }),
+    ]);
+
+    const [row] = selectSubagentsForParent(
+      useSessionStore.getState(),
+      { serverId: SERVER_ID, parentAgentId: "parent" },
+      EMPTY_PENDING_ARCHIVE_IDS,
+    );
+
+    expect(row).toMatchObject({ id: "child", waitingOn: 2 });
+  });
+
   // The track used to list subagents oldest-first. It now leads with whatever needs the user
   // and puts the newest row on top within each band, so a just-started subagent is visible
   // without scrolling. This assertion is inverted on purpose — the old order was the bug.
@@ -653,6 +700,7 @@ describe("selectSubagentsForParent", () => {
         status: "running",
         workspaceId: "workspace-1",
         backgroundWork: { count: 1 },
+        hasBusyDescendant: false,
         turn: { phase: "idle", cancellationRequestId: null },
         requiresAttention: true,
         attentionReason: "permission",
@@ -666,6 +714,7 @@ describe("selectSubagentsForParent", () => {
       "backgroundWork",
       "createdAt",
       "description",
+      "hasBusyDescendant",
       "id",
       "kind",
       "pendingPermissionCount",
@@ -842,6 +891,37 @@ describe("createSubagentsForParentSelector", () => {
     expect(after).not.toBe(before);
     // child-b is newer, and the track now puts the newest row on top within a band.
     expect(after.map((row) => row.id)).toEqual(["child-b", "child-a"]);
+  });
+
+  it.each([0, 1])("tracks grandchild activity with %i daemon waits", (waitingOn) => {
+    setAgents([
+      makeAgent({ id: "parent" }),
+      makeAgent({ id: "child", parentAgentId: "parent", waitingOn }),
+      makeAgent({ id: "grandchild", parentAgentId: "child" }),
+    ]);
+    const select = createSubagentsForParentSelector(params, EMPTY_PENDING_ARCHIVE_IDS);
+    const directChildren = () =>
+      selectSubagentBucket(useSessionStore.getState().sessions[SERVER_ID]!.agentIndex, {
+        serverId: SERVER_ID,
+        agentId: "parent",
+      });
+    const bucket = directChildren();
+    expect(bucket?.has("child")).toBe(true);
+    const check = (hasBusyDescendant: boolean) => {
+      expect(directChildren()).toBe(bucket);
+      const rows = select(useSessionStore.getState());
+      expect(rows[0]).toMatchObject({ waitingOn, hasBusyDescendant });
+      expect(rows.filter(isFinishedSubagent)).toHaveLength(waitingOn || hasBusyDescendant ? 0 : 1);
+    };
+    check(false);
+    for (const status of ["running", "idle"] as const) {
+      useSessionStore
+        .getState()
+        .setAgents(SERVER_ID, (current) =>
+          new Map(current).set("grandchild", { ...current.get("grandchild")!, status }),
+        );
+      check(status === "running");
+    }
   });
 
   it("keeps the previous rows when a changed agents map yields the same rows", () => {

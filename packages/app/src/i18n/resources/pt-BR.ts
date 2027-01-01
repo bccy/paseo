@@ -788,6 +788,7 @@ export const ptBR: TranslationResources = {
         reservedName: "Este nome é reservado. Escolha outro nome.",
         invalidName: "Informe um nome com até 80 caracteres.",
         notFound: "Este perfil não existe mais.",
+        loadFailed: "Não foi possível carregar os perfis do navegador.",
         saveFailed: "Não foi possível salvar o perfil. Tente novamente.",
         attachFailed: "Não foi possível abrir esta aba no seu perfil do navegador.",
       },
@@ -2223,6 +2224,7 @@ export const ptBR: TranslationResources = {
   devices: {
     title: "Dispositivos",
     waysToConnect: "Formas de conexão",
+    waysToConnectOff: "Desativado",
     docs: "Docs",
     docsAccessibility: "Abrir documentação de conectividade",
     refresh: "Atualizar",
@@ -3177,12 +3179,9 @@ export const ptBR: TranslationResources = {
     loading: "Carregando configurações...",
     loadFailed: "Não foi possível carregar as configurações",
     groups: {
-      app: "Este dispositivo",
-      host: "Host",
-    },
-    hostPicker: {
-      switchHost: "Trocar host",
-      local: "Local",
+      app: "Este aplicativo",
+      onThisDevice: "Neste dispositivo",
+      onThisHost: "Neste host",
     },
     backToWorkspace: "Voltar",
     addHost: "Adicionar host",
@@ -3213,9 +3212,6 @@ export const ptBR: TranslationResources = {
       about: "Sobre",
     },
     clientHosts: {
-      title: "Hosts salvos",
-      info: "Hosts aos quais este dispositivo se conecta. Nomes, ícones, selos e rotas aqui afetam apenas este dispositivo.",
-      backToHosts: "Voltar para hosts",
       routesTitle: "Como este dispositivo se conecta",
       routesInfo:
         "Rotas salvas que este dispositivo usa para alcançar este host. O Paseo escolhe a mais rápida disponível.",
@@ -3305,7 +3301,7 @@ export const ptBR: TranslationResources = {
     },
     hostSections: {
       projects: "Projetos",
-      connections: "Conexões",
+      connection: "Conexão",
       agents: "Agentes",
       tools: "Ferramentas e instruções",
       agentProfiles: "Perfis de agente",
@@ -3724,6 +3720,8 @@ export const ptBR: TranslationResources = {
     shortcuts: {
       dialogTitle: "Atalhos",
       searchPlaceholder: "Pesquisar atalhos",
+      clearSearch: "Limpar pesquisa",
+      noSearchMatches: 'Nenhum atalho corresponde a "{{query}}"',
       unavailableOnMobile: "Atalhos de teclado estão disponíveis apenas no desktop",
       capturePrompt: "Pressione o atalho...",
       captureIndexPrompt: "Termine com um número de 1 a 9.",
@@ -3834,7 +3832,7 @@ export const ptBR: TranslationResources = {
         guidance: "Remova este host e adicione-o novamente com a senha dele.",
       },
       appearance: {
-        title: "Aparência",
+        title: "Nome e ícone",
         name: {
           label: "Nome",
         },

@@ -1,6 +1,7 @@
 import type { AgentAddress } from "@getpaseo/protocol/addresses";
 import {
   getAgentStatusPriority,
+  isAgentBusy,
   type AgentStateBucketInput,
 } from "@getpaseo/protocol/agent-state-bucket";
 import { useEffect, useMemo } from "react";
@@ -8,7 +9,7 @@ import { usePendingArchiveAgentKeys } from "@/hooks/use-archive-agent";
 import { useRunAfterWorkspaceSwitch } from "@/mobile-panels/switch-cover";
 import equal from "fast-deep-equal";
 import { useStoreWithEqualityFn } from "zustand/traditional";
-import { selectSubagentBucket } from "@/stores/session-agent-index";
+import { selectSubagentBucket, type SessionAgentIndex } from "@/stores/session-agent-index";
 import { useSessionStore, type Agent } from "@/stores/session-store";
 import { parentPrefix, type ProviderDescriptors } from "./provider-index";
 import {
@@ -31,6 +32,7 @@ export interface PaseoSubagentRow {
   /** Absent from older daemons. Lets a row find the workspace the agent runs in. */
   workspaceId?: Agent["workspaceId"];
   backgroundWork?: Agent["backgroundWork"];
+  hasBusyDescendant: boolean;
   waitingOn?: Agent["waitingOn"];
   turn: Agent["turn"];
   requiresAttention: Agent["requiresAttention"];
@@ -81,7 +83,45 @@ interface SelectSubagentsParams {
 const EMPTY_SUBAGENT_ROWS: SubagentRow[] = [];
 const EMPTY_PROVIDER_SUBAGENT_ROWS: ProviderSubagentRow[] = [];
 
-function toSubagentRow(agent: Agent): SubagentRow {
+type SubagentBucket = ReadonlyMap<string, Agent> | undefined;
+
+/** Every host's subagents of `parent`, then theirs, down the tree. Each agent is visited once. */
+function selectDescendantBuckets(
+  state: SessionStoreSnapshot,
+  parent: AgentAddress,
+): SubagentBucket[] {
+  const sessions = Object.entries(state.sessions);
+  const buckets: SubagentBucket[] = [];
+  const pending: AgentAddress[] = [parent];
+  const seen = new Set([`${parent.serverId}\0${parent.agentId}`]);
+  for (let address = pending.pop(); address; address = pending.pop()) {
+    for (const [serverId, session] of sessions) {
+      const bucket = selectSubagentBucket(session.agentIndex, address);
+      if (!bucket) continue;
+      buckets.push(bucket);
+      for (const agent of bucket.values()) {
+        const key = `${serverId}\0${agent.id}`;
+        if (agent.archivedAt || seen.has(key)) continue;
+        seen.add(key);
+        pending.push({ serverId, agentId: agent.id });
+      }
+    }
+  }
+  return buckets;
+}
+
+// Recursive archive also reaches descendants the agent never subscribed to.
+export function hasBusyDescendant(state: SessionStoreSnapshot, agent: Agent): boolean {
+  const address = { serverId: agent.serverId, agentId: agent.id };
+  for (const bucket of selectDescendantBuckets(state, address)) {
+    for (const descendant of bucket?.values() ?? []) {
+      if (!descendant.archivedAt && isAgentBusy(descendant)) return true;
+    }
+  }
+  return false;
+}
+
+function toSubagentRow(state: SessionStoreSnapshot, agent: Agent): SubagentRow {
   return {
     kind: "paseo",
     address: { serverId: agent.serverId, agentId: agent.id },
@@ -94,6 +134,7 @@ function toSubagentRow(agent: Agent): SubagentRow {
     workspaceId: agent.workspaceId,
     backgroundWork: agent.backgroundWork,
     waitingOn: agent.waitingOn,
+    hasBusyDescendant: hasBusyDescendant(state, agent),
     turn: agent.turn,
     requiresAttention: agent.requiresAttention,
     attentionReason: agent.attentionReason,
@@ -148,9 +189,6 @@ function compareSubagentRows(left: SubagentRow, right: SubagentRow): number {
   if (byRank !== 0) return byRank;
   return right.createdAt.getTime() - left.createdAt.getTime();
 }
-
-type SubagentBucket = ReadonlyMap<string, Agent> | undefined;
-
 /** Each host's direct subagents of this parent. */
 function selectSubagentBuckets(
   state: SessionStoreSnapshot,
@@ -176,6 +214,7 @@ function isVisiblePaseoSubagent(
 }
 
 function toSubagentRows(
+  state: SessionStoreSnapshot,
   buckets: Array<[string, SubagentBucket]>,
   pendingArchiveIds: ReadonlySet<string>,
 ): SubagentRow[] {
@@ -183,7 +222,7 @@ function toSubagentRows(
   for (const [serverId, bucket] of buckets) {
     for (const agent of bucket?.values() ?? []) {
       if (!isVisiblePaseoSubagent(agent, serverId, pendingArchiveIds)) continue;
-      rows.push(toSubagentRow(agent));
+      rows.push(toSubagentRow(state, agent));
     }
   }
 
@@ -200,33 +239,35 @@ export function selectSubagentsForParent(
   params: SelectSubagentsParams,
   pendingArchiveIds: ReadonlySet<string>,
 ): SubagentRow[] {
-  return toSubagentRows(selectSubagentBuckets(state, params), pendingArchiveIds);
+  return toSubagentRows(state, selectSubagentBuckets(state, params), pendingArchiveIds);
 }
 
-// Session-store selectors run on every store update. Reuse the previous rows until one of this
-// parent's buckets changes, and keep them when a recompute yields equal rows so the hook's
+function isSameList(next: readonly unknown[], previous: readonly unknown[]): boolean {
+  return next.length === previous.length && next.every((item, index) => item === previous[index]);
+}
+
+// Session-store selectors run on every store update. Reuse the previous rows until a bucket in this
+// parent's tree changes, and keep them when a recompute yields equal rows so the hook's
 // equality check stays O(1).
 export function createSubagentsForParentSelector(
   params: SelectSubagentsParams,
   pendingArchiveIds: ReadonlySet<string>,
 ): (state: SessionStoreSnapshot) => SubagentRow[] {
-  let previousBuckets: Array<[string, SubagentBucket]> = [];
+  const parent = { serverId: params.serverId, agentId: params.parentAgentId };
+  let previousIndexes: SessionAgentIndex[] = [];
+  let previousBuckets: SubagentBucket[] = [];
   let previousRows: SubagentRow[] | null = null;
 
   return (state) => {
-    const buckets = selectSubagentBuckets(state, params);
-    if (
-      previousRows &&
-      buckets.length === previousBuckets.length &&
-      buckets.every(
-        ([serverId, bucket], index) =>
-          previousBuckets[index]?.[0] === serverId && previousBuckets[index]?.[1] === bucket,
-      )
-    ) {
-      return previousRows;
-    }
+    // A stream tick replaces no index, so it returns here without walking the tree.
+    const indexes = Object.values(state.sessions).map((session) => session.agentIndex);
+    if (previousRows && isSameList(indexes, previousIndexes)) return previousRows;
+    previousIndexes = indexes;
 
-    const rows = toSubagentRows(buckets, pendingArchiveIds);
+    const buckets = selectDescendantBuckets(state, parent);
+    if (previousRows && isSameList(buckets, previousBuckets)) return previousRows;
+
+    const rows = selectSubagentsForParent(state, params, pendingArchiveIds);
     previousBuckets = buckets;
     if (!previousRows || !equal(previousRows, rows)) {
       previousRows = rows;
